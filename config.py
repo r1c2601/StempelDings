@@ -2,7 +2,7 @@ import os
 import sys
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.1.0"
+APP_VERSION = "v1.2.0"
 
 
 def get_base_dir() -> str:
@@ -28,4 +28,27 @@ ABWESENHEITS_KUERZEL = {
     "Kindkrank": "KK",
     "DF": "DF",
     "WF": "WF",
+}
+
+ROLE_LABELS = {
+    "operator": "Bediener",
+    "admin": "Administrator",
+}
+
+AUDIT_ACTION_LABELS = {
+    "ENTRY_UPDATE": "Zeitbuchung geändert",
+    "ENTRY_DELETE": "Zeitbuchung gelöscht",
+    "EMP_CREATE": "Mitarbeiter angelegt",
+    "EMP_UPDATE": "Stammdaten geändert",
+    "EMP_DELETE": "Mitarbeiter gelöscht",
+    "CSV_IMPORT": "CSV-Import",
+    "USER_CREATE": "Benutzer angelegt",
+    "USER_PW_RESET": "Passwort zurückgesetzt",
+    "USER_DELETE": "Benutzer gelöscht",
+    "DEPT_CREATE": "Bereich angelegt",
+    "DEPT_RENAME": "Bereich umbenannt",
+    "DEPT_DELETE": "Bereich gelöscht",
+    "SETTING_UPDATE": "Einstellung geändert",
+    "FLAGS_CLEARED": "Markierungen freigegeben",
+    "DB_BACKUP": "Datenbank-Backup",
 }

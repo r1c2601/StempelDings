@@ -28,9 +28,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import APP_VERSION
+from config import APP_VERSION, AUDIT_ACTION_LABELS, ROLE_LABELS
 from database import DatabaseRepository, format_minutes_as_hours
-from pdf_export import export_monthly_pdf
+from pdf_export import export_employee_pdf, export_monthly_pdf
 from ui_dialogs import (
     AuthSessionManager,
     BulkAbsenceDialog,
@@ -150,7 +150,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.repo = DatabaseRepository()
         self.auth = AuthSessionManager(self.repo)
-        self.resize(1380, 860)
+        self.resize(1420, 880)
         self.setStyleSheet(STYLESHEET)
 
         self.current_bereich_filter = "ALLE"
@@ -164,7 +164,6 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # ---- SIDEBAR ----
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(230)
@@ -182,7 +181,7 @@ class MainWindow(QMainWindow):
             ("Tageserfassung", 0),
             ("Monatsübersicht", 1),
             ("Stammdaten & CSV", 2),
-            ("Audit-Log", 3),
+            ("Änderungsprotokoll", 3),
             ("Benutzer", 4),
             ("Einstellungen & Bereiche", 5),
         ]
@@ -211,7 +210,6 @@ class MainWindow(QMainWindow):
 
         main_layout.addWidget(sidebar)
 
-        # ---- CONTENT STACK ----
         self.stack = QStackedWidget()
         main_layout.addWidget(self.stack, 1)
 
@@ -233,7 +231,8 @@ class MainWindow(QMainWindow):
     def _update_session_badge(self) -> None:
         if self.auth.current_user:
             u = self.auth.current_user
-            self.session_label.setText(f"Angemeldet als:\n{u['username']} ({u['role']})")
+            role_de = ROLE_LABELS.get(u["role"], u["role"])
+            self.session_label.setText(f"Angemeldet als:\n{u['username']} ({role_de})")
         else:
             self.session_label.setText("Modus: Offener Betrieb\n(Login nur bei Änderung/Löschung)")
 
@@ -290,9 +289,7 @@ class MainWindow(QMainWindow):
 
         return current_key
 
-    # =========================================================================
-    # SEITE 0: TAGESERFASSUNG
-    # =========================================================================
+    # ---------------- SEITE 0: TAGESERFASSUNG ----------------
 
     def _build_daily_page(self) -> QWidget:
         page = QWidget()
@@ -327,7 +324,7 @@ class MainWindow(QMainWindow):
         btn_clock_out.clicked.connect(self._daily_bulk_clock_out)
         top.addWidget(btn_clock_out)
 
-        btn_absence = QPushButton("Abwesenheit eintragen")
+        btn_absence = QPushButton("Abwesenheit / Zeitraum")
         btn_absence.setObjectName("SecondaryBtn")
         btn_absence.clicked.connect(self._daily_bulk_absence)
         top.addWidget(btn_absence)
@@ -363,7 +360,7 @@ class MainWindow(QMainWindow):
         upper_box = QWidget()
         ul = QVBoxLayout(upper_box)
         ul.setContentsMargins(0, 0, 0, 0)
-        self.daily_emp_info = QLabel("Mitarbeiter (Mehrfachauswahl für gleichzeitiges Einstempeln / Bereichswechsel):")
+        self.daily_emp_info = QLabel("Mitarbeiter (Mehrfachauswahl für gleichzeitiges Einstempeln / Bereichswechsel / Abwesenheiten):")
         self.daily_emp_info.setStyleSheet("font-weight: 600; color: #334155;")
         ul.addWidget(self.daily_emp_info)
 
@@ -400,11 +397,12 @@ class MainWindow(QMainWindow):
 
         ll.addLayout(lhead)
 
-        self.daily_entries_table = QTableWidget(0, 9)
+        self.daily_entries_table = QTableWidget(0, 10)
         self.daily_entries_table.setHorizontalHeaderLabels(
-            ["Löschen", "PNr", "Nachname, Vorname", "Bereich", "Typ", "Kommen", "Gehen", "Pause", "Netto / Info"]
+            ["Löschen", "PNr", "Nachname, Vorname", "Bereich", "Typ", "Kommen", "Gehen", "Pause", "Netto / Info", "Notiz"]
         )
         self.daily_entries_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.daily_entries_table.horizontalHeader().setSectionResizeMode(9, QHeaderView.Stretch)
         self.daily_entries_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.daily_entries_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.daily_entries_table.verticalHeader().setVisible(False)
@@ -412,7 +410,7 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.daily_entries_table)
         splitter.addWidget(lower_box)
 
-        splitter.setSizes([430, 310])
+        splitter.setSizes([430, 320])
         layout.addWidget(splitter, 1)
         return page
 
@@ -447,7 +445,6 @@ class MainWindow(QMainWindow):
         employees = self.repo.list_employees(include_inactive=False)
         entries = self.repo.get_entries_for_date(work_date)
 
-        # Zaehler pro Bereich
         if "ALLE" in self.daily_filter_btns:
             self.daily_filter_btns["ALLE"].setText(f"Alle ({len(employees)})")
         for b_name, btn in self.daily_filter_btns.items():
@@ -556,6 +553,7 @@ class MainWindow(QMainWindow):
             if e["is_modified"]:
                 info_item.setBackground(QColor("#FEF08A"))
             self.daily_entries_table.setItem(r, 8, info_item)
+            self.daily_entries_table.setItem(r, 9, QTableWidgetItem(e.get("note") or ""))
 
     def _daily_bulk_clock_in(self) -> None:
         emp_ids = self._get_checked_daily_employee_ids()
@@ -575,6 +573,7 @@ class MainWindow(QMainWindow):
                 dlg.kommen_edit.text(),
                 dlg.gehen_edit.text(),
                 dlg.pause_spin.value(),
+                dlg.note_edit.text(),
             )
             self.refresh_daily_view()
             QMessageBox.information(self, "Gespeichert", f"{cnt} Dienst(e) eingetragen.")
@@ -599,12 +598,23 @@ class MainWindow(QMainWindow):
         if not emp_ids:
             QMessageBox.information(self, "Auswahl fehlt", "Bitte mindestens einen Mitarbeiter anhaken.")
             return
-        dlg = BulkAbsenceDialog(len(emp_ids), parent=self)
+        dlg = BulkAbsenceDialog(len(emp_ids), default_date=self.daily_date.date(), parent=self)
         if dlg.exec() == QDialog.Accepted:
-            work_date = self.daily_date.date().toString("yyyy-MM-dd")
-            cnt = self.repo.add_absence_entries_bulk(emp_ids, work_date, dlg.type_cb.currentText())
+            d_from = dlg.date_from.date().toString("yyyy-MM-dd")
+            d_to = dlg.date_to.date().toString("yyyy-MM-dd")
+            ins, upd = self.repo.add_absence_range_bulk(
+                emp_ids,
+                d_from,
+                d_to,
+                dlg.type_cb.currentText(),
+                skip_weekends=dlg.skip_weekends_chk.isChecked(),
+                note=dlg.note_edit.text(),
+            )
             self.refresh_daily_view()
-            QMessageBox.information(self, "Gespeichert", f"{cnt} Abwesenheit(en) eingetragen.")
+            msg = f"{ins} Abwesenheitstag(e) neu eingetragen"
+            if upd > 0:
+                msg += f", {upd} bereits gemeldete(r) Tag(e) aktualisiert"
+            QMessageBox.information(self, "Gespeichert", msg + ".")
 
     def _daily_edit_selected_entry(self) -> None:
         row = self.daily_entries_table.currentRow()
@@ -628,11 +638,12 @@ class MainWindow(QMainWindow):
                 user["username"],
                 entry["id"],
                 dlg.bereich_cb.currentText(),
-                dlg.type_cb.currentText(),
+                dlg.type_cb.currentData(),
                 dlg.kommen_edit.text(),
                 dlg.gehen_edit.text(),
                 dlg.pause_spin.value(),
                 dlg.absence_cb.currentText(),
+                dlg.note_edit.text(),
             )
             self.refresh_daily_view()
             QMessageBox.information(self, "Korrektur", msg)
@@ -660,16 +671,14 @@ class MainWindow(QMainWindow):
             self,
             "Endgültig löschen bestätigen",
             f"{len(entry_ids)} Datensatz/Datensätze wirklich endgültig aus der Datenbank löschen?\n"
-            "(Der Vorgang wird vollständig im Audit-Log gespeichert.)",
+            "(Der Vorgang wird vollständig im Änderungsprotokoll gespeichert.)",
         )
         if reply == QMessageBox.Yes:
             _, msg = self.repo.delete_time_entries_audited(user["username"], entry_ids)
             self.refresh_daily_view()
             QMessageBox.information(self, "Gelöscht", msg)
 
-    # =========================================================================
-    # SEITE 1: MONATSUEBERSICHT
-    # =========================================================================
+    # ---------------- SEITE 1: MONATSUEBERSICHT ----------------
 
     def _build_monthly_page(self) -> QWidget:
         page = QWidget()
@@ -703,18 +712,23 @@ class MainWindow(QMainWindow):
 
         top.addStretch()
 
-        legend = QLabel("  Gelb = Nachträglich geändert  ")
+        legend = QLabel("  Gelb = Geändert  |  Grau = Wochenende  ")
         legend.setStyleSheet(
-            "background: #FEF08A; color: #854D0E; border: 1px solid #FDE047; border-radius: 6px; padding: 5px 10px; font-weight: 600;"
+            "background: #FEF9C3; color: #854D0E; border: 1px solid #FDE047; border-radius: 6px; padding: 5px 10px; font-weight: 600;"
         )
         top.addWidget(legend)
 
-        btn_clear_yellow = QPushButton("Gelbe Markierungen freigeben (Admin)")
+        btn_clear_yellow = QPushButton("Markierungen freigeben (Admin)")
         btn_clear_yellow.setObjectName("SecondaryBtn")
         btn_clear_yellow.clicked.connect(self._month_clear_yellow_flags)
         top.addWidget(btn_clear_yellow)
 
-        btn_pdf = QPushButton("PDF-Export")
+        btn_emp_pdf = QPushButton("Einzel-PDF (MA)")
+        btn_emp_pdf.setObjectName("SecondaryBtn")
+        btn_emp_pdf.clicked.connect(self._month_export_single_employee_pdf)
+        top.addWidget(btn_emp_pdf)
+
+        btn_pdf = QPushButton("Monats-PDF")
         btn_pdf.setObjectName("PrimaryBtn")
         btn_pdf.clicked.connect(self._month_export_pdf)
         top.addWidget(btn_pdf)
@@ -736,7 +750,7 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Vertical)
 
-        self.month_table = QTableWidget(0, 35)
+        self.month_table = QTableWidget(0, 37)
         self.month_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.month_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.month_table.verticalHeader().setVisible(False)
@@ -759,7 +773,7 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.month_log_table)
         splitter.addWidget(log_box)
 
-        splitter.setSizes([520, 210])
+        splitter.setSizes([540, 200])
         layout.addWidget(splitter, 1)
         return page
 
@@ -795,24 +809,36 @@ class MainWindow(QMainWindow):
         year = int(self.year_combo.currentData())
         month = int(self.month_combo.currentData())
         days_in_month = calendar.monthrange(year, month)[1]
+        weekend_days = {
+            d for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() >= 5
+        }
         rows = self._get_filtered_monthly_rows()
 
-        headers = ["PNr", "Name, Vorname", "Bereich"] + [f"{d:02d}" for d in range(1, days_in_month + 1)] + ["Gesamt Std."]
+        headers = (
+            ["PNr", "Name, Vorname", "Bereich"]
+            + [f"{d:02d}" for d in range(1, days_in_month + 1)]
+            + ["Ist Std.", "Soll Std.", "Diff (+/-)"]
+        )
         self.month_table.setColumnCount(len(headers))
         self.month_table.setHorizontalHeaderLabels(headers)
         self.month_table.setColumnWidth(0, 62)
-        self.month_table.setColumnWidth(1, 185)
-        self.month_table.setColumnWidth(2, 85)
+        self.month_table.setColumnWidth(1, 180)
+        self.month_table.setColumnWidth(2, 76)
         for c in range(3, 3 + days_in_month):
-            self.month_table.setColumnWidth(c, 46)
-        self.month_table.setColumnWidth(3 + days_in_month, 85)
+            self.month_table.setColumnWidth(c, 44)
+        self.month_table.setColumnWidth(3 + days_in_month, 72)
+        self.month_table.setColumnWidth(4 + days_in_month, 72)
+        self.month_table.setColumnWidth(5 + days_in_month, 76)
 
         self.month_table.setRowCount(len(rows))
         bold_font = QFont()
         bold_font.setBold(True)
 
         for r_idx, r in enumerate(rows):
-            self.month_table.setItem(r_idx, 0, QTableWidgetItem(r["pos_nr"]))
+            pnr_item = QTableWidgetItem(r["pos_nr"])
+            pnr_item.setData(Qt.UserRole, r["employee_id"])
+            self.month_table.setItem(r_idx, 0, pnr_item)
+
             name_txt = f"{r['nachname']}, {r['vorname']}"
             if r["is_secondary_row"]:
                 name_txt += f" ({r['bereich']})"
@@ -828,13 +854,29 @@ class MainWindow(QMainWindow):
                 item.setTextAlignment(Qt.AlignCenter)
                 if r["day_modified"].get(d, False):
                     item.setBackground(QColor("#FEF08A"))
-                    item.setToolTip("Nachträglich geändert (Details im Audit-Log)")
+                    item.setToolTip("Nachträglich geändert (Details im Änderungsprotokoll)")
+                elif d in weekend_days:
+                    item.setBackground(QColor("#F1F5F9"))
                 self.month_table.setItem(r_idx, 2 + d, item)
 
-            tot_item = QTableWidgetItem(f"{r['total_hours_str']} Std.")
-            tot_item.setFont(bold_font)
-            tot_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.month_table.setItem(r_idx, 3 + days_in_month, tot_item)
+            ist_item = QTableWidgetItem(r["total_hours_str"])
+            ist_item.setFont(bold_font)
+            ist_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.month_table.setItem(r_idx, 3 + days_in_month, ist_item)
+
+            soll_item = QTableWidgetItem(r["soll_hours_str"])
+            soll_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.month_table.setItem(r_idx, 4 + days_in_month, soll_item)
+
+            diff_item = QTableWidgetItem(r["diff_hours_str"])
+            diff_item.setFont(bold_font)
+            diff_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if r["diff_hours"] is not None:
+                if r["diff_hours"] >= 0:
+                    diff_item.setForeground(QColor("#15803D"))
+                else:
+                    diff_item.setForeground(QColor("#B91C1C"))
+            self.month_table.setItem(r_idx, 5 + days_in_month, diff_item)
 
         logs = self.repo.list_audit_logs(limit=25)
         self.month_log_table.setRowCount(len(logs))
@@ -842,7 +884,7 @@ class MainWindow(QMainWindow):
             self.month_log_table.setItem(i, 0, QTableWidgetItem(lg["timestamp"]))
             self.month_log_table.setItem(i, 1, QTableWidgetItem(lg["username"]))
             self.month_log_table.setItem(i, 2, QTableWidgetItem(lg["target_label"]))
-            self.month_log_table.setItem(i, 3, QTableWidgetItem(lg["action"]))
+            self.month_log_table.setItem(i, 3, QTableWidgetItem(AUDIT_ACTION_LABELS.get(lg["action"], lg["action"])))
             self.month_log_table.setItem(i, 4, QTableWidgetItem(lg["diff_summary"]))
 
     def _month_clear_yellow_flags(self) -> None:
@@ -869,11 +911,30 @@ class MainWindow(QMainWindow):
         if not path:
             return
         export_monthly_pdf(path, self.repo.get_app_title(), year, month, self.month_bereich_filter, rows)
-        QMessageBox.information(self, "PDF erstellt", f"PDF-Bericht gespeichert unter:\n{path}")
+        QMessageBox.information(self, "PDF erstellt", f"Monats-PDF gespeichert unter:\n{path}")
 
-    # =========================================================================
-    # SEITE 2: STAMMDATEN & CSV-IMPORT
-    # =========================================================================
+    def _month_export_single_employee_pdf(self) -> None:
+        row = self.month_table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Mitarbeiter wählen", "Bitte zuerst eine Mitarbeiter-Zeile in der Monatsübersicht anklicken.")
+            return
+        emp_id = self.month_table.item(row, 0).data(Qt.UserRole)
+        emp = self.repo.get_employee_by_id(int(emp_id))
+        if not emp:
+            return
+        year = int(self.year_combo.currentData())
+        month = int(self.month_combo.currentData())
+        entries = self.repo.get_entries_for_employee_month(emp["id"], year, month)
+
+        safe_name = f"{emp['nachname']}_{emp['vorname']}".replace(" ", "_")
+        default_name = f"Arbeitszeitnachweis_{safe_name}_{year}_{month:02d}.pdf"
+        path, _ = QFileDialog.getSaveFileName(self, "Einzel-Arbeitszeitnachweis als PDF speichern", default_name, "PDF (*.pdf)")
+        if not path:
+            return
+        export_employee_pdf(path, self.repo.get_app_title(), emp, year, month, entries)
+        QMessageBox.information(self, "PDF erstellt", f"Arbeitszeitnachweis gespeichert unter:\n{path}")
+
+    # ---------------- SEITE 2: STAMMDATEN & CSV-IMPORT ----------------
 
     def _build_employees_page(self) -> QWidget:
         page = QWidget()
@@ -1045,9 +1106,7 @@ class MainWindow(QMainWindow):
             self.refresh_employees_view()
             QMessageBox.information(self, "Gelöscht", msg)
 
-    # =========================================================================
-    # SEITE 3: AUDIT-LOG
-    # =========================================================================
+    # ---------------- SEITE 3: AENDERUNGSPROTOKOLL ----------------
 
     def _build_audit_page(self) -> QWidget:
         page = QWidget()
@@ -1062,7 +1121,7 @@ class MainWindow(QMainWindow):
         top.addStretch()
 
         self.audit_search = QLineEdit()
-        self.audit_search.setPlaceholderText("Log durchsuchen (Benutzer, Mitarbeiter, Änderung)...")
+        self.audit_search.setPlaceholderText("Protokoll durchsuchen (Benutzer, Mitarbeiter, Änderung)...")
         self.audit_search.setFixedWidth(340)
         self.audit_search.textChanged.connect(self.refresh_audit_view)
         top.addWidget(self.audit_search)
@@ -1090,13 +1149,11 @@ class MainWindow(QMainWindow):
         for r, lg in enumerate(logs):
             self.audit_table.setItem(r, 0, QTableWidgetItem(lg["timestamp"]))
             self.audit_table.setItem(r, 1, QTableWidgetItem(lg["username"]))
-            self.audit_table.setItem(r, 2, QTableWidgetItem(lg["action"]))
+            self.audit_table.setItem(r, 2, QTableWidgetItem(AUDIT_ACTION_LABELS.get(lg["action"], lg["action"])))
             self.audit_table.setItem(r, 3, QTableWidgetItem(lg["target_label"]))
             self.audit_table.setItem(r, 4, QTableWidgetItem(lg["diff_summary"]))
 
-    # =========================================================================
-    # SEITE 4: BENUTZERVERWALTUNG
-    # =========================================================================
+    # ---------------- SEITE 4: BENUTZERVERWALTUNG ----------------
 
     def _build_users_page(self) -> QWidget:
         page = QWidget()
@@ -1128,8 +1185,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(top)
 
         info = QLabel(
-            "Rollen: 'operator' (Schicht-/Einsatzleiter – darf nachträgliche Korrekturen & CSV-Importe mit Log durchführen) | "
-            "'admin' (darf zusätzlich Datensätze endgültig löschen, Benutzer & Bereiche verwalten sowie gelbe Markierungen freigeben)."
+            "Rollen: 'Bediener' (Schicht-/Einsatzleiter – darf nachträgliche Korrekturen & CSV-Importe mit Protokoll durchführen) | "
+            "'Administrator' (darf zusätzlich Datensätze endgültig löschen, Benutzer & Bereiche verwalten sowie gelbe Markierungen freigeben)."
         )
         info.setWordWrap(True)
         info.setStyleSheet("color: #475569;")
@@ -1154,7 +1211,7 @@ class MainWindow(QMainWindow):
             u_item.setData(Qt.UserRole, u)
             self.users_table.setItem(r, 0, u_item)
             self.users_table.setItem(r, 1, QTableWidgetItem(u["display_name"]))
-            self.users_table.setItem(r, 2, QTableWidgetItem(u["role"]))
+            self.users_table.setItem(r, 2, QTableWidgetItem(ROLE_LABELS.get(u["role"], u["role"])))
             self.users_table.setItem(r, 3, QTableWidgetItem("Aktiv" if u["is_active"] else "Inaktiv"))
             self.users_table.setItem(r, 4, QTableWidgetItem(u["created_at"]))
 
@@ -1172,9 +1229,10 @@ class MainWindow(QMainWindow):
         dname, ok = QInputDialog.getText(self, "Neuer Benutzer", "Anzeigename (z. B. Max Mustermann):", text=uname.strip())
         if not ok:
             return
-        role, ok = QInputDialog.getItem(self, "Rolle wählen", "Rolle:", ["operator", "admin"], 0, False)
+        role_lbl, ok = QInputDialog.getItem(self, "Rolle wählen", "Rolle:", ["Bediener", "Administrator"], 0, False)
         if not ok:
             return
+        role = "admin" if role_lbl == "Administrator" else "operator"
         pw, ok = QInputDialog.getText(self, "Passwort", "Initiales Passwort:", QLineEdit.Password)
         if not ok or not pw:
             return
@@ -1225,9 +1283,7 @@ class MainWindow(QMainWindow):
             self.refresh_users_view()
             QMessageBox.information(self, "Benutzerverwaltung", msg)
 
-    # =========================================================================
-    # SEITE 5: EINSTELLUNGEN & FREI BENENNBARE BEREICHE / ARTEN
-    # =========================================================================
+    # ---------------- SEITE 5: EINSTELLUNGEN, BEREICHE & BACKUP ----------------
 
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
@@ -1235,11 +1291,18 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(20, 18, 20, 14)
         layout.setSpacing(14)
 
+        top = QHBoxLayout()
         title = QLabel("Einstellungen & Bereiche (Mitarbeiter-Arten)")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
-        layout.addWidget(title)
+        top.addWidget(title)
+        top.addStretch()
 
-        # Firmenname / Titel
+        btn_backup = QPushButton("Datenbank sichern (1-Klick-Backup)")
+        btn_backup.setObjectName("PrimaryBtn")
+        btn_backup.clicked.connect(self._settings_backup_db)
+        top.addWidget(btn_backup)
+        layout.addLayout(top)
+
         title_box = QHBoxLayout()
         title_box.addWidget(QLabel("Firmenname / App-Titel:"))
         self.title_input = QLineEdit()
@@ -1247,13 +1310,12 @@ class MainWindow(QMainWindow):
         title_box.addWidget(self.title_input)
 
         btn_save_title = QPushButton("Titel speichern (Admin)")
-        btn_save_title.setObjectName("PrimaryBtn")
+        btn_save_title.setObjectName("SecondaryBtn")
         btn_save_title.clicked.connect(self._settings_save_title)
         title_box.addWidget(btn_save_title)
         title_box.addStretch()
         layout.addLayout(title_box)
 
-        # Bereiche verwalten
         dep_head = QHBoxLayout()
         lbl_dep = QLabel("Bereiche / Mitarbeiter-Arten (z. B. GWT / GBA, Fahrer / Küche, Lager / Büro):")
         lbl_dep.setStyleSheet("font-weight: 600; color: #334155;")
@@ -1305,6 +1367,21 @@ class MainWindow(QMainWindow):
             self.dept_table.setItem(r, 0, item)
             self.dept_table.setItem(r, 1, QTableWidgetItem(str(d["sort_order"])))
             self.dept_table.setItem(r, 2, QTableWidgetItem(d["created_at"]))
+
+    def _settings_backup_db(self) -> None:
+        user = self.auth.require_auth(
+            self, "Für eine Datenbank-Sicherung bitte kurz anmelden.", require_admin=False
+        )
+        self._update_session_badge()
+        if not user:
+            return
+        today = datetime.now().strftime("%Y-%m-%d_%H%M")
+        default_name = f"zeiterfassung_backup_{today}.db"
+        path, _ = QFileDialog.getSaveFileName(self, "Datenbank-Backup speichern", default_name, "SQLite Datenbank (*.db)")
+        if not path:
+            return
+        _, msg = self.repo.backup_database(user["username"], path)
+        QMessageBox.information(self, "Datenbank-Backup", msg)
 
     def _settings_save_title(self) -> None:
         admin = self.auth.require_auth(

@@ -1,62 +1,31 @@
 ====================================================================
-  ZEITERFASSUNG - INSTALLATIONS-, BUILD- UND BEDIENUNGSANLEITUNG
+  ZEITERFASSUNG v1.2.0 - UPDATE-, BUILD- UND BEDIENUNGSANLEITUNG
 ====================================================================
 
-1. ONLINE-BUILD OHNE PYTHON-INSTALLATION (UEBER GITHUB ACTIONS)
+1. UPDATE VON v1.1 OHNE DATENVERLUST
 --------------------------------------------------------------------
-1. Erstelle auf https://github.com ein kostenloses (privates)
-   Repository, z. B. "zeiterfassung".
-2. Entpacke dieses ZIP-Archiv lokal.
-3. Klicke im neuen GitHub-Repository auf "uploading an existing file"
-   und ziehe alle entpackten Dateien INKLUSIVE des Ordners ".github"
-   ins Browserfenster. Klicke unten auf "Commit changes".
-4. Wechsle im Repository oben auf den Reiter "Actions".
-   Der Workflow "Build Windows EXE" startet automatisch (Dauer ca.
-   2-3 Minuten).
-5. Klicke nach dem gruenen Haken auf den Workflow-Lauf und lade ganz
-   unten unter "Artifacts" das Paket "Zeiterfassung_Windows" herunter.
-6. Entpacke das heruntergeladene Paket und starte "Zeiterfassung.exe".
+1. Laufende Zeiterfassung.exe schliessen.
+2. Sicherheitshalber eine Kopie von data\zeiterfassung.db anlegen.
+3. Die neuen Python-Dateien (.py) in dein GitHub-Repository hochladen
+   (vorhandene Dateien werden dabei ersetzt).
+4. Unter "Actions" den fertigen Build "Zeiterfassung_Windows" laden,
+   per Rechtsklick -> Eigenschaften -> Zulassen (oder Unblock-File)
+   freigeben und entpacken.
+5. Nur "Zeiterfassung.exe" und den Ordner "_internal" in deinen
+   bestehenden Programmordner kopieren.
+   Deine Datenbank data\zeiterfassung.db bleibt erhalten und wird beim
+   ersten Start automatisch um das neue Notiz-Feld erweitert!
 
-2. ALTERNATIVE: LOKALER BUILD AUF EINEM PRIVATEN WINDOWS-PC
+2. NEU IN VERSION v1.2.0
 --------------------------------------------------------------------
-1. Python fuer Windows installieren (Haken bei "Add Python to PATH").
-2. Dieses ZIP entpacken und "build_exe.bat" per Doppelklick starten.
-3. Fertige App liegt unter: dist\Zeiterfassung\Zeiterfassung.exe
-   (Bei Weitergabe immer den kompletten Ordner kopieren!)
-
-3. ERSTER START & ANPASSUNG AN DIE EIGENE FIRMA
---------------------------------------------------------------------
-* Die Datenbank startet komplett LEER (keine Demo-Mitarbeiter).
-* Standard-Admin beim ersten Start:
-    Benutzername: admin
-    Passwort:     admin123
-  (Bitte unter "Benutzer" sofort ein eigenes Passwort setzen!)
-
-* Firmenname & Bereiche / Mitarbeiter-Arten umbenennen:
-  Oeffne links "Einstellungen". Dort kannst du (als Admin):
-  - den Firmennamen / App-Titel festlegen (erscheint auch im PDF),
-  - die Bereiche frei umbenennen oder weitere anlegen, z. B.:
-      "GWT" & "GBA"
-      "Fahrer" & "Kueche" & "Service"
-      "Lager" & "Buero"
-  Alle Filter, Auswahllisten und bereits erfassten Daten passen sich
-  automatisch an.
-
-4. BERECHTIGUNGEN & AUDIT-LOG
---------------------------------------------------------------------
-* Offener Betrieb im Alltag: Einstempeln, Ausstempeln, Mehrfachdienste
-  inkl. Bereichswechsel am selben Tag sowie Abwesenheiten laufen
-  ohne Login-Zwang.
-* Nachtraegliche Aenderungen -> erfordern Benutzer-Login (operator/admin),
-  werden mit Vorher/Nachher im Audit-Log gespeichert und in der
-  Monatsuebersicht GELB markiert.
-* Endgueltiges Loeschen, Benutzerverwaltung, Einstellungen und Freigabe
-  gelber Markierungen -> NUR Administrator (admin).
-
-5. CSV-IMPORT FORMAT
---------------------------------------------------------------------
-Semikolon-getrennte CSV (UTF-8 oder Windows-1252/Excel-CSV):
-Pos;Nachname;Vorname;Wochenstunden;Abwesenheitsstunden;Bereich
-
-Hinweis: Wenn in der Spalte "Bereich" neue Bereichsnamen stehen, die
-noch nicht angelegt sind, legt die App diese beim Import automatisch an!
+* Abwesenheiten als Zeitraum (Von - Bis) inkl. Option "Wochenenden
+  ueberspringen" und automatischer Erkennung bereits gemeldeter Tage
+  (z. B. telefonische Erstmeldung -> spaetere AU-Bestaetigung).
+* Komplett eingedeutschte Oberflaeche (Dienst/Schicht, Abwesenheit,
+  Bediener/Administrator, deutsche Klartext-Aktionen im Audit-Log).
+* Optionales Notiz-Feld fuer jede Dienst- und Abwesenheitsbuchung.
+* Monatsuebersicht mit farblich abgesetzten Wochenenden (Sa/So) sowie
+  Soll-/Ist-Stunden und Differenz (+/-).
+* Einzel-Arbeitszeitnachweis als PDF fuer jeden Mitarbeiter (inkl.
+  Unterschriftszeilen).
+* 1-Klick-Datenbank-Backup unter "Einstellungen & Bereiche".

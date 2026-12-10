@@ -1,8 +1,11 @@
 import time
 from typing import Any, Dict, List, Optional
 
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDateEdit,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -81,7 +84,7 @@ class LoginDialog(QDialog):
         layout.addWidget(info)
 
         if require_admin:
-            badge = QLabel("Erforderliche Rolle: Administrator (admin)")
+            badge = QLabel("Erforderliche Rolle: Administrator")
             badge.setStyleSheet(
                 "background: #FEF3C7; color: #92400E; padding: 6px 10px; border-radius: 6px; font-weight: bold;"
             )
@@ -135,7 +138,7 @@ class BulkShiftDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle(f"Dienst eintragen ({count} Mitarbeiter)")
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(380)
 
         layout = QVBoxLayout(self)
         lbl = QLabel(
@@ -162,10 +165,14 @@ class BulkShiftDialog(QDialog):
         self.pause_spin.setSingleStep(5)
         self.pause_spin.setSuffix(" Min")
 
+        self.note_edit = QLineEdit("")
+        self.note_edit.setPlaceholderText("Optional (z. B. Einspringer, Sonderfahrt)")
+
         form.addRow("Bereich / Art:", self.bereich_cb)
         form.addRow("Kommen:", self.kommen_edit)
         form.addRow("Gehen (optional):", self.gehen_edit)
         form.addRow("Pause:", self.pause_spin)
+        form.addRow("Notiz (optional):", self.note_edit)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -224,26 +231,57 @@ class BulkClockOutDialog(QDialog):
 
 
 class BulkAbsenceDialog(QDialog):
-    def __init__(self, count: int, parent=None):
+    def __init__(self, count: int, default_date: QDate, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Abwesenheit eintragen ({count} Mitarbeiter)")
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(390)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f"Abwesenheit für <b>{count} ausgewählte Mitarbeiter</b> eintragen:"))
+        info = QLabel(
+            f"Abwesenheit für <b>{count} ausgewählte Mitarbeiter</b> eintragen.<br>"
+            "<i>Für einen Zeitraum (z. B. AU / Urlaub) einfach Von- und Bis-Datum wählen. "
+            "Bereits gemeldete Tage (z. B. telefonische Erstmeldung) werden automatisch aktualisiert statt verdoppelt.</i>"
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
 
         form = QFormLayout()
         self.type_cb = QComboBox()
         self.type_cb.addItems(ABWESENHEITS_TYPEN)
+
+        self.date_from = QDateEdit(default_date)
+        self.date_from.setCalendarPopup(True)
+        self.date_from.setDisplayFormat("dd.MM.yyyy")
+
+        self.date_to = QDateEdit(default_date)
+        self.date_to.setCalendarPopup(True)
+        self.date_to.setDisplayFormat("dd.MM.yyyy")
+
+        self.skip_weekends_chk = QCheckBox("Wochenenden (Sa/So) überspringen")
+        self.skip_weekends_chk.setChecked(True)
+
+        self.note_edit = QLineEdit("")
+        self.note_edit.setPlaceholderText("Optional (z. B. Tel. Meldung 05:30 / AU liegt vor)")
+
         form.addRow("Abwesenheitsart:", self.type_cb)
+        form.addRow("Von Datum:", self.date_from)
+        form.addRow("Bis Datum:", self.date_to)
+        form.addRow("", self.skip_weekends_chk)
+        form.addRow("Notiz (optional):", self.note_edit)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("Eintragen")
         buttons.button(QDialogButtonBox.Cancel).setText("Abbrechen")
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _validate_and_accept(self) -> None:
+        if self.date_to.date() < self.date_from.date():
+            QMessageBox.warning(self, "Ungültiger Zeitraum", "Das 'Bis'-Datum darf nicht vor dem 'Von'-Datum liegen.")
+            return
+        self.accept()
 
 
 class EditEntryDialog(QDialog):
@@ -253,11 +291,11 @@ class EditEntryDialog(QDialog):
         self.setWindowTitle(
             f"Datensatz korrigieren – {entry['pos_nr']} {entry['nachname']}, {entry['vorname']}"
         )
-        self.setMinimumWidth(390)
+        self.setMinimumWidth(410)
 
         layout = QVBoxLayout(self)
         warn = QLabel(
-            "Hinweis: Diese Änderung wird mit Vorher/Nachher-Werten im Audit-Log gespeichert "
+            "Hinweis: Diese Änderung wird mit Vorher/Nachher-Werten im Änderungsprotokoll gespeichert "
             "und in der Monatsübersicht gelb markiert."
         )
         warn.setWordWrap(True)
@@ -266,8 +304,11 @@ class EditEntryDialog(QDialog):
 
         form = QFormLayout()
         self.type_cb = QComboBox()
-        self.type_cb.addItems(["SHIFT", "ABSENCE"])
-        self.type_cb.setCurrentText(entry["entry_type"])
+        self.type_cb.addItem("Dienst / Schicht", "SHIFT")
+        self.type_cb.addItem("Abwesenheit", "ABSENCE")
+        idx = self.type_cb.findData(entry["entry_type"])
+        if idx >= 0:
+            self.type_cb.setCurrentIndex(idx)
 
         self.bereich_cb = QComboBox()
         all_opts = list(bereiche)
@@ -289,16 +330,20 @@ class EditEntryDialog(QDialog):
         if entry.get("absence_type") in ABWESENHEITS_TYPEN:
             self.absence_cb.setCurrentText(entry["absence_type"])
 
+        self.note_edit = QLineEdit(entry.get("note") or "")
+        self.note_edit.setPlaceholderText("Optional (z. B. AU liegt vor, Korrekturgrund)")
+
         form.addRow("Buchungstyp:", self.type_cb)
         form.addRow("Bereich / Art:", self.bereich_cb)
         form.addRow("Kommen:", self.kommen_edit)
         form.addRow("Gehen:", self.gehen_edit)
         form.addRow("Pause:", self.pause_spin)
         form.addRow("Abwesenheit:", self.absence_cb)
+        form.addRow("Notiz:", self.note_edit)
         layout.addLayout(form)
 
-        self.type_cb.currentTextChanged.connect(self._toggle_fields)
-        self._toggle_fields(self.type_cb.currentText())
+        self.type_cb.currentIndexChanged.connect(self._toggle_fields)
+        self._toggle_fields()
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("Änderung speichern")
@@ -307,8 +352,8 @@ class EditEntryDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def _toggle_fields(self, t: str) -> None:
-        is_shift = t == "SHIFT"
+    def _toggle_fields(self) -> None:
+        is_shift = self.type_cb.currentData() == "SHIFT"
         self.kommen_edit.setEnabled(is_shift)
         self.gehen_edit.setEnabled(is_shift)
         self.pause_spin.setEnabled(is_shift)
