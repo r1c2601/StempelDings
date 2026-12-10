@@ -24,7 +24,7 @@ jobs:
 
       - name: Windows EXE mit PyInstaller bauen
         run: |
-          pyinstaller --noconfirm --noconsole --onedir --name "Zeiterfassung" --collect-all PySide6 --collect-all reportlab main.py
+          pyinstaller --noconfirm --noconsole --onedir --name "Zeiterfassung" --collect-all PySide6 --collect-all reportlab --collect-all psycopg main.py
           New-Item -ItemType Directory -Force -Path "dist\Zeiterfassung\data" | Out-Null
           if (Test-Path "vorlage_mitarbeiter.csv") { Copy-Item "vorlage_mitarbeiter.csv" "dist\Zeiterfassung\" -Force }
           if (Test-Path "ANLEITUNG.txt") { Copy-Item "ANLEITUNG.txt" "dist\Zeiterfassung\" -Force }
