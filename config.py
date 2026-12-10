@@ -1,10 +1,10 @@
 import json
 import os
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.3.0"
+APP_VERSION = "v1.3.1"
 
 
 def get_exe_dir() -> str:
@@ -17,11 +17,14 @@ def get_path_config_file() -> str:
     return os.path.join(get_exe_dir(), "path_config.json")
 
 
+def get_default_data_dir() -> str:
+    return os.path.join(get_exe_dir(), "data")
+
+
 def load_path_config() -> Dict[str, Any]:
     cfg_path = get_path_config_file()
-    default_data_dir = os.path.join(get_exe_dir(), "data")
     cfg = {
-        "data_dir": default_data_dir,
+        "data_dir": get_default_data_dir(),
         "db_filename": "zeiterfassung.db",
     }
     if os.path.exists(cfg_path):
@@ -49,15 +52,32 @@ def save_path_config(data_dir: str, db_filename: str = "zeiterfassung.db") -> st
     return cfg_path
 
 
-def get_data_dir() -> str:
-    d_dir = load_path_config()["data_dir"]
-    os.makedirs(d_dir, exist_ok=True)
-    return d_dir
+def resolve_db_path() -> Tuple[str, bool, str]:
+    cfg = load_path_config()
+    configured_dir = cfg["data_dir"]
+    db_name = cfg["db_filename"]
+    default_dir = get_default_data_dir()
+
+    try:
+        os.makedirs(configured_dir, exist_ok=True)
+        probe_file = os.path.join(configured_dir, ".write_test.tmp")
+        with open(probe_file, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe_file)
+        return os.path.join(configured_dir, db_name), False, ""
+    except Exception as exc:
+        os.makedirs(default_dir, exist_ok=True)
+        fallback_path = os.path.join(default_dir, db_name)
+        msg = (
+            f"Der konfigurierte Datenordner '{configured_dir}' ist aktuell nicht erreichbar "
+            f"({exc}). Es wird vorübergehend die lokale Datenbank verwendet: {fallback_path}"
+        )
+        return fallback_path, True, msg
 
 
 def get_db_path() -> str:
-    cfg = load_path_config()
-    return os.path.join(get_data_dir(), cfg["db_filename"])
+    path, _, _ = resolve_db_path()
+    return path
 
 
 AUTH_SESSION_TIMEOUT_SECONDS = 600  # 10 Minuten
@@ -95,5 +115,4 @@ AUDIT_ACTION_LABELS = {
     "FLAGS_CLEARED": "Markierungen freigegeben",
     "DB_BACKUP": "Datenbank-Backup",
     "DB_PATH_CHANGE": "Datenbankpfad geändert",
-    "PG_MIGRATE": "PostgreSQL-Migration",
 }

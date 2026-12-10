@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import ABWESENHEITS_KUERZEL, DEFAULT_APP_TITLE, DEFAULT_AREAS, get_db_path
+from config import ABWESENHEITS_KUERZEL, DEFAULT_APP_TITLE, DEFAULT_AREAS, resolve_db_path
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -65,8 +65,11 @@ class DatabaseRepository:
     """
 
     def __init__(self, db_path: Optional[str] = None):
+        self.startup_warning = ''
         if db_path is None:
-            db_path = get_db_path()
+            db_path, is_fb, warn = resolve_db_path()
+            if is_fb:
+                self.startup_warning = warn
         self.db_path = db_path
         self._init_db()
 

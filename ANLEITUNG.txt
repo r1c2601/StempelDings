@@ -1,24 +1,16 @@
 ====================================================================
-  ZEITERFASSUNG v1.3.0 - ZENTRALER PFAD & POSTGRESQL-MIGRATION
+  STEMPELDINGS v1.3.1 - STABILER SQLITE-BETRIEB & ZENTRALER PFAD
 ====================================================================
 
-1. MEHRERE ARBEITSPLAETZE MIT ZENTRALER DATENBANK (UNC / LAUFWERK)
+1. ZENTRALER DATENORDNER (LAUFWERK / UNC) MIT SICHEREM FALLBACK
 --------------------------------------------------------------------
-1. Auf jedem Arbeitsplatz nur Zeiterfassung.exe und den Ordner
-   "_internal" lokal ablegen (ohne lokale Datenbank).
-2. Unter "Einstellungen, Speicherort & Bereiche" den zentralen
-   Ordnerpfad (z. B. \\Server\Freigabe\Stempeldings\Daten oder
-   ein Netzlaufwerk) eintragen und auf "Pfad uebernehmen (Admin)"
-   klicken.
-3. Jeder Arbeitsplatz merkt sich den Pfad lokal in "path_config.json"
-   und arbeitet auf derselben zentralen zeiterfassung.db.
-
-2. SQLITE -> POSTGRESQL MIGRATION
---------------------------------------------------------------------
-* Unter "Einstellungen, Speicherort & Bereiche" -> "Nach PostgreSQL
-  migrieren (Admin)" lassen sich alle Tabellen (Mitarbeiter,
-  Buchungen, Bereiche, Benutzer, Einstellungen und Audit-Log) inkl.
-  Sequenzen in eine PostgreSQL-Datenbank uebertragen.
-* Hinweis: Fuer den direkten Verbindungsaufbau wird der Treiber
-  "psycopg" (bzw. "psycopg2") benoetigt (im Build/requirements.txt
-  enthalten).
+1. Unter "Einstellungen, Speicherort & Bereiche" den gewünschten
+   Ordnerpfad eintragen oder waehlen und mit "Pfad uebernehmen (Admin)"
+   speichern.
+2. Vor dem Uebernehmen prueft die App automatisch, ob der Zielordner
+   beschreibbar ist.
+3. Falls ein konfiguriertes Netzlaufwerk/UNC beim Start einmal nicht
+   erreichbar ist, faellt die App sauber auf den lokalen data-Ordner
+   zurueck, statt den Start zu blockieren.
+4. Falls ein gespeicherter Pfad komplett zurueckgesetzt werden soll:
+   Einfach "path_config.json" im Programmordner loeschen.

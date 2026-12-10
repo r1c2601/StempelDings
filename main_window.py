@@ -41,7 +41,6 @@ from ui_dialogs import (
     EditEntryDialog,
     EmployeeDialog,
 )
-from ui_pg_migration import PostgresMigrationDialog
 
 STYLESHEET = """
 QMainWindow {
@@ -225,6 +224,8 @@ class MainWindow(QMainWindow):
 
         self._refresh_branding()
         self._switch_page(0)
+        if getattr(self.repo, "startup_warning", ""):
+            QMessageBox.warning(self, "Hinweis zum Datenordner", self.repo.startup_warning)
 
     def _refresh_branding(self) -> None:
         title = self.repo.get_app_title()
@@ -1300,11 +1301,6 @@ class MainWindow(QMainWindow):
         top.addWidget(title)
         top.addStretch()
 
-        btn_pg = QPushButton("Nach PostgreSQL migrieren (Admin)")
-        btn_pg.setObjectName("SecondaryBtn")
-        btn_pg.clicked.connect(self._settings_pg_migrate)
-        top.addWidget(btn_pg)
-
         btn_backup = QPushButton("Datenbank sichern (1-Klick-Backup)")
         btn_backup.setObjectName("PrimaryBtn")
         btn_backup.clicked.connect(self._settings_backup_db)
@@ -1389,7 +1385,7 @@ class MainWindow(QMainWindow):
     def refresh_settings_view(self) -> None:
         cfg = load_path_config()
         self.db_dir_input.setText(cfg["data_dir"])
-        self.active_db_lbl.setText(f"Aktive Datenbank: {get_db_path()}")
+        self.active_db_lbl.setText(f"Aktive Datenbank: {self.repo.db_path}")
         self.title_input.setText(self.repo.get_app_title())
         depts = self.repo.list_departments()
         self.dept_table.setRowCount(len(depts))
@@ -1420,14 +1416,22 @@ class MainWindow(QMainWindow):
         if not admin:
             return
 
-        old_db_path = get_db_path()
+        old_db_path = self.repo.db_path
         cfg = load_path_config()
         target_db_path = os.path.join(new_dir, cfg["db_filename"])
 
         try:
             os.makedirs(new_dir, exist_ok=True)
+            probe_file = os.path.join(new_dir, ".write_test.tmp")
+            with open(probe_file, "w", encoding="utf-8") as f:
+                f.write("ok")
+            os.remove(probe_file)
         except Exception as exc:
-            QMessageBox.critical(self, "Pfad nicht erreichbar", f"Zielordner konnte nicht erstellt/geöffnet werden:\n{exc}")
+            QMessageBox.critical(
+                self,
+                "Pfad nicht beschreibbar/erreichbar",
+                f"Zielordner konnte nicht geprüft werden:\n{exc}",
+            )
             return
 
         if os.path.abspath(old_db_path) != os.path.abspath(target_db_path) and os.path.exists(old_db_path):
@@ -1438,7 +1442,11 @@ class MainWindow(QMainWindow):
                     "Soll die bisherige Datenbank in den neuen Zielordner kopiert werden, damit alle Daten sofort dort verfügbar sind?",
                 )
                 if ans == QMessageBox.Yes:
-                    shutil.copy2(old_db_path, target_db_path)
+                    try:
+                        shutil.copy2(old_db_path, target_db_path)
+                    except Exception as exc:
+                        QMessageBox.critical(self, "Kopieren fehlgeschlagen", f"Konnte Datenbank nicht kopieren:\n{exc}")
+                        return
 
         save_path_config(new_dir, cfg["db_filename"])
         self.repo = DatabaseRepository(db_path=target_db_path)
@@ -1453,26 +1461,6 @@ class MainWindow(QMainWindow):
         self._refresh_branding()
         self.refresh_settings_view()
         QMessageBox.information(self, "Datenbankpfad gespeichert", f"Aktive Datenbank jetzt:\n{target_db_path}")
-
-    def _settings_pg_migrate(self) -> None:
-        admin = self.auth.require_auth(
-            self, "Die Migration nach PostgreSQL darf nur durch einen Administrator ausgeführt werden.", require_admin=True
-        )
-        self._update_session_badge()
-        if not admin:
-            return
-
-        dlg = PostgresMigrationDialog(get_db_path(), admin["username"], parent=self)
-        dlg.exec()
-        if dlg.migration_succeeded:
-            self.repo.log_external_action(
-                admin["username"],
-                "PG_MIGRATE",
-                "database",
-                "PostgreSQL",
-                dlg.last_summary or "SQLite nach PostgreSQL migriert",
-            )
-            self.refresh_audit_view()
 
     def _settings_backup_db(self) -> None:
         user = self.auth.require_auth(
