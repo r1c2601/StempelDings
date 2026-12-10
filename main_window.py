@@ -493,19 +493,26 @@ class MainWindow(QMainWindow):
                 status = "Bereit"
             else:
                 parts = []
-                tot_min = 0
+                work_min = 0
+                standby_min = 0
                 has_open = False
                 for x in emp_e:
-                    tot_min += int(x["net_minutes"] or 0)
+                    m_val = int(x["net_minutes"] or 0)
                     if x["entry_type"] == "ABSENCE":
                         parts.append(f"{x['absence_type']} ({x['bereich']})")
+                        if x.get("absence_type") == "Bereitschaft":
+                            standby_min += m_val
                     else:
+                        work_min += m_val
                         g_txt = x["gehen"] if x["gehen"] else "offen"
                         if not x["gehen"]:
                             has_open = True
                         parts.append(f"{x['bereich']} {x['kommen']}-{g_txt}")
                 summary = " | ".join(parts)
-                net_str = f"{format_minutes_as_hours(tot_min)} Std."
+                if standby_min > 0:
+                    net_str = f"{format_minutes_as_hours(work_min)} Std. (B: {format_minutes_as_hours(standby_min)} Std.)"
+                else:
+                    net_str = f"{format_minutes_as_hours(work_min)} Std."
                 status = "Aktiv (offen)" if has_open else "Erfasst"
 
             self.daily_emp_table.setItem(r, 4, QTableWidgetItem(summary))
