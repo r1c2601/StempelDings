@@ -1129,6 +1129,7 @@ class DatabaseRepository:
         if not entry_ids:
             return 0, "Keine Datensätze zum Löschen ausgewählt."
         deleted = 0
+        affected_pairs = set()
         with self._connect() as conn:
             for eid in entry_ids:
                 old = conn.execute(
@@ -1197,23 +1198,39 @@ class DatabaseRepository:
         for emp in employees:
             eid = emp["id"]
             emp_entries = by_emp.get(eid, [])
-            emp_total_minutes_all = sum(int(e["net_minutes"] or 0) for e in emp_entries)
+            non_standby_entries = [
+                e for e in emp_entries
+                if not (e["entry_type"] == "ABSENCE" and e["absence_type"] == "Bereitschaft")
+            ]
+            standby_entries = [
+                e for e in emp_entries
+                if e["entry_type"] == "ABSENCE" and e["absence_type"] == "Bereitschaft"
+            ]
+
+            emp_total_minutes_all = sum(int(e["net_minutes"] or 0) for e in non_standby_entries)
             soll_hours = (float(emp["wochenstunden"]) / 5.0) * workdays
             diff_hours = (emp_total_minutes_all / 60.0) - soll_hours
 
-            used_bereiche = sorted({e["bereich"] for e in emp_entries})
+            used_bereiche = sorted({e["bereich"] for e in non_standby_entries})
             if not used_bereiche:
                 used_bereiche = [emp["default_bereich"]]
             elif emp["default_bereich"] in used_bereiche:
                 used_bereiche.remove(emp["default_bereich"])
                 used_bereiche.insert(0, emp["default_bereich"])
 
-            for idx_b, ber in enumerate(used_bereiche):
-                ber_entries = [e for e in emp_entries if e["bereich"] == ber]
+            row_specs: List[Tuple[str, str, List[Dict[str, Any]]]] = []
+            for ber in used_bereiche:
+                ber_e = [e for e in non_standby_entries if e["bereich"] == ber]
+                row_specs.append(("WORK_ABS", ber, ber_e))
+
+            if standby_entries:
+                row_specs.append(("STANDBY", "Bereitschaft", standby_entries))
+
+            for idx_b, (row_kind, row_label, r_entries) in enumerate(row_specs):
                 days: Dict[int, Dict[str, Any]] = {}
                 total_minutes = 0
 
-                for e in ber_entries:
+                for e in r_entries:
                     day_num = int(e["work_date"].split("-")[2])
                     cell = days.setdefault(
                         day_num,
@@ -1227,7 +1244,6 @@ class DatabaseRepository:
                         kuerzel = ABWESENHEITS_KUERZEL.get(e["absence_type"], e["absence_type"])
                         if kuerzel not in cell["labels"]:
                             cell["labels"].append(kuerzel)
-                        # Abwesenheitsstunden fliessen in Monatssumme/Soll/Diff ein, aber nicht in die Tageszelle
                         total_minutes += int(e["net_minutes"] or 0)
                     else:
                         mins = int(e["net_minutes"] or 0)
@@ -1238,9 +1254,7 @@ class DatabaseRepository:
                 day_modified: Dict[int, bool] = {}
                 for d_num, c_data in days.items():
                     day_modified[d_num] = c_data["is_modified"]
-                    if c_data["labels"] and c_data["minutes"] > 0:
-                        day_display[d_num] = f"{'/'.join(c_data['labels'])} / {format_minutes_as_hours(c_data['minutes'])}"
-                    elif c_data["labels"]:
+                    if c_data["labels"]:
                         day_display[d_num] = "/".join(c_data["labels"])
                     elif c_data["minutes"] > 0:
                         day_display[d_num] = format_minutes_as_hours(c_data["minutes"])
@@ -1248,14 +1262,16 @@ class DatabaseRepository:
                         day_display[d_num] = "offen"
 
                 is_primary = (idx_b == 0)
+                is_standby_row = (row_kind == "STANDBY")
                 matrix_rows.append(
                     {
                         "employee_id": eid,
                         "pos_nr": emp["pos_nr"],
                         "nachname": emp["nachname"],
                         "vorname": emp["vorname"],
-                        "bereich": ber,
+                        "bereich": row_label,
                         "is_secondary_row": not is_primary,
+                        "is_standby_row": is_standby_row,
                         "days": day_display,
                         "day_modified": day_modified,
                         "total_minutes": total_minutes,
