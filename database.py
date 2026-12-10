@@ -1170,8 +1170,9 @@ class DatabaseRepository:
 
                     if e["entry_type"] == "ABSENCE":
                         kuerzel = ABWESENHEITS_KUERZEL.get(e["absence_type"], e["absence_type"])
-                        cell["labels"].append(kuerzel)
-                        cell["minutes"] += int(e["net_minutes"] or 0)
+                        if kuerzel not in cell["labels"]:
+                            cell["labels"].append(kuerzel)
+                        # Abwesenheitsstunden fliessen in Monatssumme/Soll/Diff ein, aber nicht in die Tageszelle
                         total_minutes += int(e["net_minutes"] or 0)
                     else:
                         mins = int(e["net_minutes"] or 0)
@@ -1182,11 +1183,8 @@ class DatabaseRepository:
                 day_modified: Dict[int, bool] = {}
                 for d_num, c_data in days.items():
                     day_modified[d_num] = c_data["is_modified"]
-                    if c_data["labels"] and c_data["minutes"] == 0:
+                    if c_data["labels"]:
                         day_display[d_num] = "/".join(c_data["labels"])
-                    elif c_data["labels"]:
-                        hrs = format_minutes_as_hours(c_data["minutes"])
-                        day_display[d_num] = f"{'/'.join(c_data['labels'])} ({hrs})"
                     elif c_data["minutes"] > 0:
                         day_display[d_num] = format_minutes_as_hours(c_data["minutes"])
                     else:

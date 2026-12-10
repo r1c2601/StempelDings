@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.3.1"
+APP_VERSION = "v1.3.2"
 
 
 def get_exe_dir() -> str:
