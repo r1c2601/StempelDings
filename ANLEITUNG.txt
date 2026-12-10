@@ -1,31 +1,24 @@
 ====================================================================
-  ZEITERFASSUNG v1.2.0 - UPDATE-, BUILD- UND BEDIENUNGSANLEITUNG
+  ZEITERFASSUNG v1.3.0 - ZENTRALER PFAD & POSTGRESQL-MIGRATION
 ====================================================================
 
-1. UPDATE VON v1.1 OHNE DATENVERLUST
+1. MEHRERE ARBEITSPLAETZE MIT ZENTRALER DATENBANK (UNC / LAUFWERK)
 --------------------------------------------------------------------
-1. Laufende Zeiterfassung.exe schliessen.
-2. Sicherheitshalber eine Kopie von data\zeiterfassung.db anlegen.
-3. Die neuen Python-Dateien (.py) in dein GitHub-Repository hochladen
-   (vorhandene Dateien werden dabei ersetzt).
-4. Unter "Actions" den fertigen Build "Zeiterfassung_Windows" laden,
-   per Rechtsklick -> Eigenschaften -> Zulassen (oder Unblock-File)
-   freigeben und entpacken.
-5. Nur "Zeiterfassung.exe" und den Ordner "_internal" in deinen
-   bestehenden Programmordner kopieren.
-   Deine Datenbank data\zeiterfassung.db bleibt erhalten und wird beim
-   ersten Start automatisch um das neue Notiz-Feld erweitert!
+1. Auf jedem Arbeitsplatz nur Zeiterfassung.exe und den Ordner
+   "_internal" lokal ablegen (ohne lokale Datenbank).
+2. Unter "Einstellungen, Speicherort & Bereiche" den zentralen
+   Ordnerpfad (z. B. \\Server\Freigabe\Stempeldings\Daten oder
+   ein Netzlaufwerk) eintragen und auf "Pfad uebernehmen (Admin)"
+   klicken.
+3. Jeder Arbeitsplatz merkt sich den Pfad lokal in "path_config.json"
+   und arbeitet auf derselben zentralen zeiterfassung.db.
 
-2. NEU IN VERSION v1.2.0
+2. SQLITE -> POSTGRESQL MIGRATION
 --------------------------------------------------------------------
-* Abwesenheiten als Zeitraum (Von - Bis) inkl. Option "Wochenenden
-  ueberspringen" und automatischer Erkennung bereits gemeldeter Tage
-  (z. B. telefonische Erstmeldung -> spaetere AU-Bestaetigung).
-* Komplett eingedeutschte Oberflaeche (Dienst/Schicht, Abwesenheit,
-  Bediener/Administrator, deutsche Klartext-Aktionen im Audit-Log).
-* Optionales Notiz-Feld fuer jede Dienst- und Abwesenheitsbuchung.
-* Monatsuebersicht mit farblich abgesetzten Wochenenden (Sa/So) sowie
-  Soll-/Ist-Stunden und Differenz (+/-).
-* Einzel-Arbeitszeitnachweis als PDF fuer jeden Mitarbeiter (inkl.
-  Unterschriftszeilen).
-* 1-Klick-Datenbank-Backup unter "Einstellungen & Bereiche".
+* Unter "Einstellungen, Speicherort & Bereiche" -> "Nach PostgreSQL
+  migrieren (Admin)" lassen sich alle Tabellen (Mitarbeiter,
+  Buchungen, Bereiche, Benutzer, Einstellungen und Audit-Log) inkl.
+  Sequenzen in eine PostgreSQL-Datenbank uebertragen.
+* Hinweis: Fuer den direkten Verbindungsaufbau wird der Treiber
+  "psycopg" (bzw. "psycopg2") benoetigt (im Build/requirements.txt
+  enthalten).

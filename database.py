@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import ABWESENHEITS_KUERZEL, DB_PATH, DEFAULT_APP_TITLE, DEFAULT_AREAS
+from config import ABWESENHEITS_KUERZEL, DEFAULT_APP_TITLE, DEFAULT_AREAS, get_db_path
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -64,7 +64,9 @@ class DatabaseRepository:
     SQLite (WAL-Modus + Indizes) mit automatischer Schema-Migration.
     """
 
-    def __init__(self, db_path: str = DB_PATH):
+    def __init__(self, db_path: Optional[str] = None):
+        if db_path is None:
+            db_path = get_db_path()
         self.db_path = db_path
         self._init_db()
 
@@ -72,7 +74,9 @@ class DatabaseRepository:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        is_unc = str(self.db_path).startswith("\\\\") or str(self.db_path).startswith("//")
+        conn.execute("PRAGMA journal_mode = DELETE;" if is_unc else "PRAGMA journal_mode = WAL;")
         return conn
 
     def _init_db(self) -> None:
@@ -218,6 +222,26 @@ class DatabaseRepository:
         )
 
     # ---------------- BACKUP ----------------
+    def log_external_action(
+        self,
+        actor_username: str,
+        action: str,
+        entity_type: str,
+        target_label: str,
+        diff_summary: str,
+    ) -> None:
+        with self._connect() as conn:
+            self._write_audit(
+                conn,
+                actor_username,
+                action,
+                entity_type,
+                None,
+                target_label,
+                diff_summary,
+            )
+
+
 
     def backup_database(self, actor_username: str, dest_path: str) -> Tuple[bool, str]:
         try:

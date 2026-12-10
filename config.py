@@ -1,21 +1,64 @@
+import json
 import os
 import sys
+from typing import Any, Dict
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.2.0"
+APP_VERSION = "v1.3.0"
 
 
-def get_base_dir() -> str:
+def get_exe_dir() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
 
 
-BASE_DIR = get_base_dir()
-DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
+def get_path_config_file() -> str:
+    return os.path.join(get_exe_dir(), "path_config.json")
 
-DB_PATH = os.path.join(DATA_DIR, "zeiterfassung.db")
+
+def load_path_config() -> Dict[str, Any]:
+    cfg_path = get_path_config_file()
+    default_data_dir = os.path.join(get_exe_dir(), "data")
+    cfg = {
+        "data_dir": default_data_dir,
+        "db_filename": "zeiterfassung.db",
+    }
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                if loaded.get("data_dir"):
+                    cfg["data_dir"] = str(loaded["data_dir"]).strip()
+                if loaded.get("db_filename"):
+                    cfg["db_filename"] = str(loaded["db_filename"]).strip()
+        except Exception:
+            pass
+    return cfg
+
+
+def save_path_config(data_dir: str, db_filename: str = "zeiterfassung.db") -> str:
+    cfg_path = get_path_config_file()
+    payload = {
+        "data_dir": data_dir.strip(),
+        "db_filename": (db_filename or "zeiterfassung.db").strip(),
+    }
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    return cfg_path
+
+
+def get_data_dir() -> str:
+    d_dir = load_path_config()["data_dir"]
+    os.makedirs(d_dir, exist_ok=True)
+    return d_dir
+
+
+def get_db_path() -> str:
+    cfg = load_path_config()
+    return os.path.join(get_data_dir(), cfg["db_filename"])
+
 
 AUTH_SESSION_TIMEOUT_SECONDS = 600  # 10 Minuten
 
@@ -51,4 +94,6 @@ AUDIT_ACTION_LABELS = {
     "SETTING_UPDATE": "Einstellung geändert",
     "FLAGS_CLEARED": "Markierungen freigegeben",
     "DB_BACKUP": "Datenbank-Backup",
+    "DB_PATH_CHANGE": "Datenbankpfad geändert",
+    "PG_MIGRATE": "PostgreSQL-Migration",
 }
