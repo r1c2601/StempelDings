@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.3.2"
+APP_VERSION = "v1.3.3"
 
 
 def get_exe_dir() -> str:
@@ -84,13 +84,14 @@ AUTH_SESSION_TIMEOUT_SECONDS = 600  # 10 Minuten
 
 DEFAULT_AREAS = ["Bereich 1", "Bereich 2"]
 
-ABWESENHEITS_TYPEN = ["Urlaub", "Krank", "Kindkrank", "DF", "WF"]
+ABWESENHEITS_TYPEN = ["Urlaub", "Krank", "Kindkrank", "DF", "WF", "Bereitschaft"]
 ABWESENHEITS_KUERZEL = {
     "Urlaub": "U",
     "Krank": "K",
     "Kindkrank": "KK",
     "DF": "DF",
     "WF": "WF",
+    "Bereitschaft": "B",
 }
 
 ROLE_LABELS = {

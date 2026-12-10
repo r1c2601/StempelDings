@@ -676,6 +676,7 @@ class DatabaseRepository:
         if not emp_ids:
             return 0, "Keine Mitarbeiter ausgewählt."
         deleted = 0
+        affected_pairs = set()
         with self._connect() as conn:
             for eid in emp_ids:
                 old = conn.execute("SELECT * FROM employees WHERE id = ?", (eid,)).fetchone()
@@ -794,6 +795,36 @@ class DatabaseRepository:
         return created, skipped, f"Import abgeschlossen: {created} neu angelegt, {skipped} übersprungen."
 
     # ---------------- ZEITERFASSUNG ----------------
+    def _recalc_standby_for_emp_date(self, conn: sqlite3.Connection, employee_id: int, work_date: str) -> None:
+        """
+        Berechnet Bereitschaftsminuten an einem Tag neu:
+        24:00 Std. (1440 Min) Basis abzueglich aller gebuchten SHIFT-Minuten an diesem Tag.
+        """
+        standby_rows = conn.execute(
+            """
+            SELECT id FROM time_entries
+            WHERE employee_id = ? AND work_date = ? AND entry_type = 'ABSENCE' AND absence_type = 'Bereitschaft'
+            """,
+            (employee_id, work_date),
+        ).fetchall()
+        if not standby_rows:
+            return
+        shift_mins = conn.execute(
+            """
+            SELECT COALESCE(SUM(net_minutes), 0) AS m FROM time_entries
+            WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'
+            """,
+            (employee_id, work_date),
+        ).fetchone()["m"]
+        rem_mins = max(0, 1440 - int(shift_mins or 0))
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for sr in standby_rows:
+            conn.execute(
+                "UPDATE time_entries SET net_minutes = ?, updated_at = ? WHERE id = ?",
+                (rem_mins, now, sr["id"]),
+            )
+
+
 
     def get_entries_for_date(self, work_date: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
@@ -856,6 +887,8 @@ class DatabaseRepository:
                     ),
                 )
                 inserted += 1
+            for eid in employee_ids:
+                self._recalc_standby_for_emp_date(conn, eid, work_date)
         return inserted
 
     def add_absence_range_bulk(
@@ -891,7 +924,7 @@ class DatabaseRepository:
                 ).fetchone()
                 if not emp:
                     continue
-                net_min = int(round(float(emp["abwesenheitsstunden"]) * 60))
+                base_min = 1440 if absence_type == "Bereitschaft" else int(round(float(emp["abwesenheitsstunden"]) * 60))
 
                 cur_d = d_start
                 while cur_d <= d_end:
@@ -899,6 +932,14 @@ class DatabaseRepository:
                         cur_d += timedelta(days=1)
                         continue
                     d_str = cur_d.strftime("%Y-%m-%d")
+                    if absence_type == "Bereitschaft":
+                        sh_m = conn.execute(
+                            "SELECT COALESCE(SUM(net_minutes), 0) AS m FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
+                            (eid, d_str),
+                        ).fetchone()["m"]
+                        net_min = max(0, base_min - int(sh_m or 0))
+                    else:
+                        net_min = base_min
 
                     existing = conn.execute(
                         """
@@ -970,6 +1011,8 @@ class DatabaseRepository:
                         (gehen.strip(), p_val, net_min, now, r["id"]),
                     )
                     updated += 1
+            for eid in employee_ids:
+                self._recalc_standby_for_emp_date(conn, eid, work_date)
         return updated
 
     def update_time_entry_audited(
@@ -1009,7 +1052,14 @@ class DatabaseRepository:
                 kommen = ""
                 gehen = ""
                 pause_min = 0
-                net_min = int(round(float(old_d["abwesenheitsstunden"]) * 60))
+                if absence_type == "Bereitschaft":
+                    sh_m = conn.execute(
+                        "SELECT COALESCE(SUM(net_minutes), 0) AS m FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
+                        (old_d["employee_id"], old_d["work_date"]),
+                    ).fetchone()["m"]
+                    net_min = max(0, 1440 - int(sh_m or 0))
+                else:
+                    net_min = int(round(float(old_d["abwesenheitsstunden"]) * 60))
             else:
                 entry_type = "SHIFT"
                 absence_type = ""
@@ -1059,6 +1109,7 @@ class DatabaseRepository:
                 "note": note_clean,
             }
             target_label = f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']} ({old_d['work_date']})"
+            self._recalc_standby_for_emp_date(conn, old_d["employee_id"], old_d["work_date"])
             self._write_audit(
                 conn,
                 actor_username,
@@ -1101,6 +1152,7 @@ class DatabaseRepository:
                     )
 
                 conn.execute("DELETE FROM time_entries WHERE id = ?", (eid,))
+                affected_pairs.add((old_d["employee_id"], old_d["work_date"]))
                 target_label = f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']} ({old_d['work_date']})"
                 self._write_audit(
                     conn,
@@ -1114,6 +1166,9 @@ class DatabaseRepository:
                     None,
                 )
                 deleted += 1
+        with self._connect() as conn:
+            for a_eid, a_date in affected_pairs:
+                self._recalc_standby_for_emp_date(conn, a_eid, a_date)
         return deleted, f"{deleted} Datensatz/Datensätze endgültig gelöscht und im Audit-Log protokolliert."
 
     # ---------------- MONATSUEBERSICHT ----------------
@@ -1183,7 +1238,9 @@ class DatabaseRepository:
                 day_modified: Dict[int, bool] = {}
                 for d_num, c_data in days.items():
                     day_modified[d_num] = c_data["is_modified"]
-                    if c_data["labels"]:
+                    if c_data["labels"] and c_data["minutes"] > 0:
+                        day_display[d_num] = f"{'/'.join(c_data['labels'])} / {format_minutes_as_hours(c_data['minutes'])}"
+                    elif c_data["labels"]:
                         day_display[d_num] = "/".join(c_data["labels"])
                     elif c_data["minutes"] > 0:
                         day_display[d_num] = format_minutes_as_hours(c_data["minutes"])
