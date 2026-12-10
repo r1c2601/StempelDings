@@ -1,0 +1,1102 @@
+import csv
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from config import ABWESENHEITS_KUERZEL, DB_PATH, DEFAULT_APP_TITLE, DEFAULT_AREAS
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    if salt is None:
+        salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, _ = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    candidate = hash_password(password, salt)
+    return hmac.compare_digest(candidate, stored_hash)
+
+
+def calc_net_minutes(kommen: str, gehen: str, pause_min: int) -> int:
+    if not kommen or not gehen:
+        return 0
+    try:
+        kh, km = map(int, kommen.strip().split(":"))
+        gh, gm = map(int, gehen.strip().split(":"))
+        start = kh * 60 + km
+        end = gh * 60 + gm
+        if end < start:
+            end += 24 * 60
+        return max(0, (end - start) - max(0, int(pause_min or 0)))
+    except Exception:
+        return 0
+
+
+def format_minutes_as_hours(minutes: int) -> str:
+    hours = minutes / 60.0
+    return f"{hours:.2f}".replace(".", ",")
+
+
+class DatabaseRepository:
+    """
+    Zentrale Datenzugriffsschicht (Repository).
+    Aktuell SQLite (WAL-Modus + Indizes). Fuer einen spaeteren Umstieg auf
+    PostgreSQL muss nur diese Klasse angepasst werden.
+    """
+
+    def __init__(self, db_path: str = DB_PATH):
+        self.db_path = db_path
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS departments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('operator', 'admin')),
+                    password_hash TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS employees (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pos_nr TEXT NOT NULL,
+                    nachname TEXT NOT NULL,
+                    vorname TEXT NOT NULL,
+                    wochenstunden REAL NOT NULL DEFAULT 40.0,
+                    abwesenheitsstunden REAL NOT NULL DEFAULT 8.0,
+                    default_bereich TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_employees_active_name
+                    ON employees(is_active, nachname, vorname);
+
+                CREATE TABLE IF NOT EXISTS time_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    employee_id INTEGER NOT NULL,
+                    work_date TEXT NOT NULL,
+                    bereich TEXT NOT NULL,
+                    entry_type TEXT NOT NULL CHECK(entry_type IN ('SHIFT', 'ABSENCE')),
+                    kommen TEXT DEFAULT '',
+                    gehen TEXT DEFAULT '',
+                    pause_min INTEGER NOT NULL DEFAULT 0,
+                    absence_type TEXT DEFAULT '',
+                    net_minutes INTEGER NOT NULL DEFAULT 0,
+                    is_modified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_time_entries_date
+                    ON time_entries(work_date);
+
+                CREATE INDEX IF NOT EXISTS idx_time_entries_emp_date
+                    ON time_entries(employee_id, work_date);
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_id INTEGER,
+                    target_label TEXT NOT NULL,
+                    diff_summary TEXT NOT NULL,
+                    before_json TEXT DEFAULT '',
+                    after_json TEXT DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_log_ts
+                    ON audit_log(timestamp DESC);
+                """
+            )
+
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            # Standard-Einstellungen
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('app_title', ?)",
+                (DEFAULT_APP_TITLE,),
+            )
+
+            # Neutrale Standard-Bereiche (nur wenn Tabelle leer)
+            if conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"] == 0:
+                for idx, area_name in enumerate(DEFAULT_AREAS, start=1):
+                    conn.execute(
+                        "INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)",
+                        (area_name, idx, now),
+                    )
+
+            # Standard-Admin (nur wenn noch kein Benutzer existiert)
+            if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
+                conn.execute(
+                    "INSERT INTO users (username, display_name, role, password_hash, is_active, created_at) VALUES (?, ?, 'admin', ?, 1, ?)",
+                    ("admin", "Administrator", hash_password("admin123"), now),
+                )
+
+    def _write_audit(
+        self,
+        conn: sqlite3.Connection,
+        username: str,
+        action: str,
+        entity_type: str,
+        entity_id: Optional[int],
+        target_label: str,
+        diff_summary: str,
+        before_data: Optional[Dict[str, Any]] = None,
+        after_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            """
+            INSERT INTO audit_log (
+                timestamp, username, action, entity_type, entity_id,
+                target_label, diff_summary, before_json, after_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now,
+                username,
+                action,
+                entity_type,
+                entity_id,
+                target_label,
+                diff_summary,
+                json.dumps(before_data, ensure_ascii=False) if before_data else "",
+                json.dumps(after_data, ensure_ascii=False) if after_data else "",
+            ),
+        )
+
+    # ---------------- EINSTELLUNGEN & BEREICHE / ARTEN ----------------
+
+    def get_app_title(self) -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = 'app_title'").fetchone()
+            return row["value"] if row and row["value"].strip() else DEFAULT_APP_TITLE
+
+    def set_app_title(self, actor_username: str, new_title: str) -> Tuple[bool, str]:
+        new_title = new_title.strip()
+        if not new_title:
+            return False, "Der Firmenname / Titel darf nicht leer sein."
+        with self._connect() as conn:
+            old_row = conn.execute("SELECT value FROM app_settings WHERE key = 'app_title'").fetchone()
+            old_val = old_row["value"] if old_row else DEFAULT_APP_TITLE
+            if old_val == new_title:
+                return True, "Keine Änderung am Titel."
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('app_title', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (new_title,),
+            )
+            self._write_audit(
+                conn,
+                actor_username,
+                "SETTING_UPDATE",
+                "setting",
+                None,
+                "App-Titel",
+                f"Titel geändert: '{old_val}' -> '{new_title}'",
+            )
+        return True, f"Titel auf '{new_title}' aktualisiert."
+
+    def list_departments(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM departments ORDER BY sort_order ASC, name COLLATE NOCASE ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_department_names(self) -> List[str]:
+        names = [d["name"] for d in self.list_departments()]
+        return names if names else list(DEFAULT_AREAS)
+
+    def _ensure_department_exists(self, conn: sqlite3.Connection, name: str) -> str:
+        clean = name.strip()
+        if not clean:
+            row = conn.execute("SELECT name FROM departments ORDER BY sort_order ASC, id ASC LIMIT 1").fetchone()
+            return row["name"] if row else DEFAULT_AREAS[0]
+        existing = conn.execute(
+            "SELECT name FROM departments WHERE LOWER(name) = LOWER(?)", (clean,)
+        ).fetchone()
+        if existing:
+            return existing["name"]
+        max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM departments").fetchone()["m"]
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)",
+            (clean, max_ord + 1, now),
+        )
+        return clean
+
+    def create_department(self, actor_username: str, name: str) -> Tuple[bool, str]:
+        name = name.strip()
+        if not name:
+            return False, "Der Bereichsname darf nicht leer sein."
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self._connect() as conn:
+                dup = conn.execute("SELECT id FROM departments WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
+                if dup:
+                    return False, f"Der Bereich '{name}' existiert bereits."
+                max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM departments").fetchone()["m"]
+                cur = conn.execute(
+                    "INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)",
+                    (name, max_ord + 1, now),
+                )
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "DEPT_CREATE",
+                    "department",
+                    cur.lastrowid,
+                    name,
+                    f"Neuer Bereich / Mitarbeiter-Art angelegt: '{name}'",
+                )
+            return True, f"Bereich '{name}' wurde angelegt."
+        except sqlite3.IntegrityError:
+            return False, f"Der Bereich '{name}' existiert bereits."
+
+    def rename_department(self, actor_username: str, dept_id: int, new_name: str) -> Tuple[bool, str]:
+        new_name = new_name.strip()
+        if not new_name:
+            return False, "Der neue Name darf nicht leer sein."
+        with self._connect() as conn:
+            old = conn.execute("SELECT * FROM departments WHERE id = ?", (dept_id,)).fetchone()
+            if not old:
+                return False, "Bereich nicht gefunden."
+            old_name = old["name"]
+            if old_name == new_name:
+                return True, "Keine Änderung vorgenommen."
+            dup = conn.execute(
+                "SELECT id FROM departments WHERE LOWER(name) = LOWER(?) AND id != ?",
+                (new_name, dept_id),
+            ).fetchone()
+            if dup:
+                return False, f"Ein anderer Bereich heißt bereits '{new_name}'."
+
+            conn.execute("UPDATE departments SET name = ? WHERE id = ?", (new_name, dept_id))
+            emp_cnt = conn.execute(
+                "UPDATE employees SET default_bereich = ? WHERE default_bereich = ?",
+                (new_name, old_name),
+            ).rowcount
+            entry_cnt = conn.execute(
+                "UPDATE time_entries SET bereich = ? WHERE bereich = ?",
+                (new_name, old_name),
+            ).rowcount
+
+            self._write_audit(
+                conn,
+                actor_username,
+                "DEPT_RENAME",
+                "department",
+                dept_id,
+                f"{old_name} -> {new_name}",
+                f"Bereich umbenannt: '{old_name}' -> '{new_name}' ({emp_cnt} MA, {entry_cnt} Buchungen aktualisiert)",
+                {"name": old_name},
+                {"name": new_name},
+            )
+        return True, f"Bereich '{old_name}' wurde erfolgreich in '{new_name}' umbenannt."
+
+    def delete_department(self, actor_username: str, dept_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) AS cnt FROM departments").fetchone()["cnt"]
+            if total <= 1:
+                return False, "Mindestens ein Bereich muss erhalten bleiben."
+            old = conn.execute("SELECT * FROM departments WHERE id = ?", (dept_id,)).fetchone()
+            if not old:
+                return False, "Bereich nicht gefunden."
+            name = old["name"]
+            emp_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM employees WHERE default_bereich = ?", (name,)
+            ).fetchone()["cnt"]
+            entry_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM time_entries WHERE bereich = ?", (name,)
+            ).fetchone()["cnt"]
+            if emp_cnt > 0 or entry_cnt > 0:
+                return (
+                    False,
+                    f"'{name}' wird noch verwendet ({emp_cnt} Mitarbeiter, {entry_cnt} Buchungen). "
+                    "Bitte zuerst umbenennen oder Mitarbeiter einem anderen Bereich zuordnen.",
+                )
+            conn.execute("DELETE FROM departments WHERE id = ?", (dept_id,))
+            self._write_audit(
+                conn,
+                actor_username,
+                "DEPT_DELETE",
+                "department",
+                dept_id,
+                name,
+                f"Ungenutzten Bereich gelöscht: '{name}'",
+            )
+        return True, f"Bereich '{name}' wurde gelöscht."
+
+    # ---------------- BENUTZERVERWALTUNG ----------------
+
+    def authenticate_user(self, username: str, password: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1",
+                (username.strip(),),
+            ).fetchone()
+            if row and verify_password(password, row["password_hash"]):
+                return dict(row)
+        return None
+
+    def list_users(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, username, display_name, role, is_active, created_at FROM users ORDER BY username"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def create_user(
+        self, actor_username: str, username: str, display_name: str, role: str, password: str
+    ) -> Tuple[bool, str]:
+        username = username.strip()
+        display_name = display_name.strip() or username
+        if not username or not password:
+            return False, "Benutzername und Passwort dürfen nicht leer sein."
+        if role not in ("operator", "admin"):
+            return False, "Ungültige Rolle."
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "INSERT INTO users (username, display_name, role, password_hash, is_active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+                    (username, display_name, role, hash_password(password), now),
+                )
+                uid = cur.lastrowid
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "USER_CREATE",
+                    "user",
+                    uid,
+                    f"{username} ({display_name})",
+                    f"Neuer Benutzer angelegt (Rolle: {role})",
+                    None,
+                    {"username": username, "display_name": display_name, "role": role},
+                )
+            return True, f"Benutzer '{username}' wurde angelegt."
+        except sqlite3.IntegrityError:
+            return False, f"Benutzername '{username}' existiert bereits."
+
+    def reset_user_password(
+        self, actor_username: str, user_id: int, new_password: str
+    ) -> Tuple[bool, str]:
+        if not new_password:
+            return False, "Neues Passwort darf nicht leer sein."
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                return False, "Benutzer nicht gefunden."
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(new_password), user_id),
+            )
+            self._write_audit(
+                conn,
+                actor_username,
+                "USER_PW_RESET",
+                "user",
+                user_id,
+                f"{row['username']} ({row['display_name']})",
+                "Passwort wurde neu gesetzt",
+            )
+        return True, f"Passwort für '{row['username']}' aktualisiert."
+
+    def delete_user(self, actor_username: str, user_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                return False, "Benutzer nicht gefunden."
+            if row["role"] == "admin":
+                admin_cnt = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1"
+                ).fetchone()["cnt"]
+                if admin_cnt <= 1:
+                    return False, "Der letzte aktive Administrator kann nicht gelöscht werden."
+
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self._write_audit(
+                conn,
+                actor_username,
+                "USER_DELETE",
+                "user",
+                user_id,
+                f"{row['username']} ({row['display_name']})",
+                f"Benutzer gelöscht (Rolle war: {row['role']})",
+                {"username": row["username"], "role": row["role"]},
+                None,
+            )
+        return True, f"Benutzer '{row['username']}' wurde endgültig gelöscht."
+
+    # ---------------- STAMMDATEN & CSV-IMPORT ----------------
+
+    def list_employees(self, include_inactive: bool = False) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if include_inactive:
+                rows = conn.execute(
+                    "SELECT * FROM employees ORDER BY nachname COLLATE NOCASE, vorname COLLATE NOCASE"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM employees WHERE is_active = 1 ORDER BY nachname COLLATE NOCASE, vorname COLLATE NOCASE"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def create_employee(
+        self,
+        actor_username: str,
+        pos_nr: str,
+        nachname: str,
+        vorname: str,
+        wochenstunden: float = 40.0,
+        abwesenheitsstunden: float = 8.0,
+        default_bereich: str = "",
+    ) -> Tuple[bool, str]:
+        nachname = nachname.strip()
+        vorname = vorname.strip()
+        pos_nr = pos_nr.strip()
+        if not nachname and not vorname:
+            return False, "Nachname oder Vorname muss angegeben werden."
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._connect() as conn:
+            bereich = self._ensure_department_exists(conn, default_bereich)
+            cur = conn.execute(
+                """
+                INSERT INTO employees (
+                    pos_nr, nachname, vorname, wochenstunden,
+                    abwesenheitsstunden, default_bereich, is_active, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (pos_nr, nachname, vorname, float(wochenstunden), float(abwesenheitsstunden), bereich, now),
+            )
+            emp_id = cur.lastrowid
+            self._write_audit(
+                conn,
+                actor_username,
+                "EMP_CREATE",
+                "employee",
+                emp_id,
+                f"{pos_nr} - {nachname}, {vorname}",
+                f"Mitarbeiter angelegt (Bereich: {bereich}, WStd: {wochenstunden}, AStd: {abwesenheitsstunden})",
+            )
+        return True, f"Mitarbeiter '{nachname}, {vorname}' angelegt."
+
+    def update_employee(
+        self,
+        actor_username: str,
+        emp_id: int,
+        pos_nr: str,
+        nachname: str,
+        vorname: str,
+        wochenstunden: float,
+        abwesenheitsstunden: float,
+        default_bereich: str,
+        is_active: int = 1,
+    ) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            old = conn.execute("SELECT * FROM employees WHERE id = ?", (emp_id,)).fetchone()
+            if not old:
+                return False, "Mitarbeiter nicht gefunden."
+
+            bereich = self._ensure_department_exists(conn, default_bereich)
+            old_d = dict(old)
+            new_d = {
+                "pos_nr": pos_nr.strip(),
+                "nachname": nachname.strip(),
+                "vorname": vorname.strip(),
+                "wochenstunden": float(wochenstunden),
+                "abwesenheitsstunden": float(abwesenheitsstunden),
+                "default_bereich": bereich,
+                "is_active": int(is_active),
+            }
+
+            diffs = []
+            for key, label in [
+                ("pos_nr", "PNr"),
+                ("nachname", "Nachname"),
+                ("vorname", "Vorname"),
+                ("wochenstunden", "Wochenstd."),
+                ("abwesenheitsstunden", "Abw.-Std."),
+                ("default_bereich", "Bereich"),
+                ("is_active", "Aktiv"),
+            ]:
+                if old_d[key] != new_d[key]:
+                    diffs.append(f"{label}: {old_d[key]} -> {new_d[key]}")
+
+            if not diffs:
+                return True, "Keine Änderungen vorgenommen."
+
+            conn.execute(
+                """
+                UPDATE employees
+                SET pos_nr = ?, nachname = ?, vorname = ?, wochenstunden = ?,
+                    abwesenheitsstunden = ?, default_bereich = ?, is_active = ?
+                WHERE id = ?
+                """,
+                (
+                    new_d["pos_nr"],
+                    new_d["nachname"],
+                    new_d["vorname"],
+                    new_d["wochenstunden"],
+                    new_d["abwesenheitsstunden"],
+                    new_d["default_bereich"],
+                    new_d["is_active"],
+                    emp_id,
+                ),
+            )
+            self._write_audit(
+                conn,
+                actor_username,
+                "EMP_UPDATE",
+                "employee",
+                emp_id,
+                f"{new_d['pos_nr']} - {new_d['nachname']}, {new_d['vorname']}",
+                "; ".join(diffs),
+                old_d,
+                new_d,
+            )
+        return True, "Stammdaten gespeichert und protokolliert."
+
+    def delete_employees_permanently(
+        self, actor_username: str, emp_ids: List[int]
+    ) -> Tuple[int, str]:
+        if not emp_ids:
+            return 0, "Keine Mitarbeiter ausgewählt."
+        deleted = 0
+        with self._connect() as conn:
+            for eid in emp_ids:
+                old = conn.execute("SELECT * FROM employees WHERE id = ?", (eid,)).fetchone()
+                if not old:
+                    continue
+                old_d = dict(old)
+                entry_cnt = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM time_entries WHERE employee_id = ?", (eid,)
+                ).fetchone()["cnt"]
+                conn.execute("DELETE FROM employees WHERE id = ?", (eid,))
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "EMP_DELETE",
+                    "employee",
+                    eid,
+                    f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']}",
+                    f"Mitarbeiter endgültig gelöscht (inkl. {entry_cnt} Zeitbuchungen)",
+                    old_d,
+                    None,
+                )
+                deleted += 1
+        return deleted, f"{deleted} Mitarbeiter endgültig gelöscht."
+
+    def import_employees_csv(
+        self, actor_username: str, csv_path: str
+    ) -> Tuple[int, int, str]:
+        with open(csv_path, "rb") as f:
+            raw_bytes = f.read()
+        text = None
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                text = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            return 0, 0, "Datei-Kodierung konnte nicht gelesen werden."
+
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return 0, 0, "Die CSV-Datei ist leer."
+
+        delimiter = ";" if ";" in lines[0] else ","
+        reader = csv.reader(lines, delimiter=delimiter)
+
+        created = 0
+        skipped = 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def parse_num(val: str, default: float) -> float:
+            s = (val or "").strip().replace(",", ".")
+            if not s:
+                return default
+            try:
+                return float(s)
+            except ValueError:
+                return default
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT LOWER(TRIM(pos_nr)) AS p, LOWER(TRIM(nachname)) AS nn, LOWER(TRIM(vorname)) AS vn FROM employees"
+            ).fetchall()
+            existing_names = {(r["nn"], r["vn"]) for r in existing if r["nn"] and r["vn"]}
+            existing_pos = {r["p"] for r in existing if r["p"]}
+
+            for row_idx, row in enumerate(reader):
+                if len(row) < 2:
+                    continue
+                pos_raw = row[0].strip()
+                nachname = row[1].strip() if len(row) > 1 else ""
+                vorname = row[2].strip() if len(row) > 2 else ""
+
+                if row_idx == 0 and pos_raw.lower() in ("pos", "pnr", "personalnummer") and nachname.lower() == "nachname":
+                    continue
+                if not nachname and not vorname:
+                    continue
+
+                key_name = (nachname.lower(), vorname.lower())
+                if (nachname and vorname and key_name in existing_names) or (
+                    not nachname and pos_raw.lower() in existing_pos
+                ):
+                    skipped += 1
+                    continue
+
+                w_std = parse_num(row[3], 40.0) if len(row) > 3 else 40.0
+                a_std = parse_num(row[4], 8.0) if len(row) > 4 else 8.0
+                raw_bereich = row[5].strip() if len(row) > 5 else ""
+                bereich = self._ensure_department_exists(conn, raw_bereich)
+
+                conn.execute(
+                    """
+                    INSERT INTO employees (
+                        pos_nr, nachname, vorname, wochenstunden,
+                        abwesenheitsstunden, default_bereich, is_active, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (pos_raw, nachname, vorname, w_std, a_std, bereich, now),
+                )
+                existing_names.add(key_name)
+                if pos_raw:
+                    existing_pos.add(pos_raw.lower())
+                created += 1
+
+            self._write_audit(
+                conn,
+                actor_username,
+                "CSV_IMPORT",
+                "employee",
+                None,
+                os.path.basename(csv_path),
+                f"CSV-Import: {created} neu angelegt, {skipped} übersprungen",
+            )
+
+        return created, skipped, f"Import abgeschlossen: {created} neu angelegt, {skipped} übersprungen."
+
+    # ---------------- ZEITERFASSUNG ----------------
+
+    def get_entries_for_date(self, work_date: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, e.pos_nr, e.nachname, e.vorname, e.abwesenheitsstunden
+                FROM time_entries t
+                JOIN employees e ON e.id = t.employee_id
+                WHERE t.work_date = ?
+                ORDER BY e.nachname COLLATE NOCASE, e.vorname COLLATE NOCASE, t.id ASC
+                """,
+                (work_date,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_shift_entries_bulk(
+        self,
+        employee_ids: List[int],
+        work_date: str,
+        bereich: str,
+        kommen: str,
+        gehen: str = "",
+        pause_min: int = 0,
+    ) -> int:
+        if not employee_ids:
+            return 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        net_min = calc_net_minutes(kommen, gehen, pause_min)
+        inserted = 0
+        with self._connect() as conn:
+            bereich_clean = self._ensure_department_exists(conn, bereich)
+            for eid in employee_ids:
+                conn.execute(
+                    """
+                    INSERT INTO time_entries (
+                        employee_id, work_date, bereich, entry_type,
+                        kommen, gehen, pause_min, absence_type, net_minutes,
+                        is_modified, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'SHIFT', ?, ?, ?, '', ?, 0, ?, ?)
+                    """,
+                    (eid, work_date, bereich_clean, kommen.strip(), gehen.strip(), int(pause_min or 0), net_min, now, now),
+                )
+                inserted += 1
+        return inserted
+
+    def add_absence_entries_bulk(
+        self,
+        employee_ids: List[int],
+        work_date: str,
+        absence_type: str,
+    ) -> int:
+        if not employee_ids:
+            return 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        inserted = 0
+        with self._connect() as conn:
+            for eid in employee_ids:
+                emp = conn.execute(
+                    "SELECT default_bereich, abwesenheitsstunden FROM employees WHERE id = ?", (eid,)
+                ).fetchone()
+                if not emp:
+                    continue
+                net_min = int(round(float(emp["abwesenheitsstunden"]) * 60))
+                conn.execute(
+                    """
+                    INSERT INTO time_entries (
+                        employee_id, work_date, bereich, entry_type,
+                        kommen, gehen, pause_min, absence_type, net_minutes,
+                        is_modified, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'ABSENCE', '', '', 0, ?, ?, 0, ?, ?)
+                    """,
+                    (eid, work_date, emp["default_bereich"], absence_type, net_min, now, now),
+                )
+                inserted += 1
+        return inserted
+
+    def clock_out_open_shifts_bulk(
+        self,
+        employee_ids: List[int],
+        work_date: str,
+        gehen: str,
+        pause_min: Optional[int] = None,
+    ) -> int:
+        if not employee_ids:
+            return 0
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        updated = 0
+        with self._connect() as conn:
+            for eid in employee_ids:
+                open_rows = conn.execute(
+                    """
+                    SELECT * FROM time_entries
+                    WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT' AND (gehen IS NULL OR TRIM(gehen) = '')
+                    """,
+                    (eid, work_date),
+                ).fetchall()
+                for r in open_rows:
+                    p_val = int(pause_min) if pause_min is not None else int(r["pause_min"] or 0)
+                    net_min = calc_net_minutes(r["kommen"], gehen, p_val)
+                    conn.execute(
+                        """
+                        UPDATE time_entries
+                        SET gehen = ?, pause_min = ?, net_minutes = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (gehen.strip(), p_val, net_min, now, r["id"]),
+                    )
+                    updated += 1
+        return updated
+
+    def update_time_entry_audited(
+        self,
+        actor_username: str,
+        entry_id: int,
+        bereich: str,
+        entry_type: str,
+        kommen: str,
+        gehen: str,
+        pause_min: int,
+        absence_type: str,
+    ) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            old = conn.execute(
+                """
+                SELECT t.*, e.pos_nr, e.nachname, e.vorname, e.abwesenheitsstunden
+                FROM time_entries t
+                JOIN employees e ON e.id = t.employee_id
+                WHERE t.id = ?
+                """,
+                (entry_id,),
+            ).fetchone()
+            if not old:
+                return False, "Datensatz nicht gefunden."
+
+            old_d = dict(old)
+            bereich_clean = self._ensure_department_exists(conn, bereich or old_d["bereich"])
+            kommen = kommen.strip()
+            gehen = gehen.strip()
+            pause_min = int(pause_min or 0)
+            absence_type = absence_type.strip()
+
+            if entry_type == "ABSENCE":
+                kommen = ""
+                gehen = ""
+                pause_min = 0
+                net_min = int(round(float(old_d["abwesenheitsstunden"]) * 60))
+            else:
+                entry_type = "SHIFT"
+                absence_type = ""
+                net_min = calc_net_minutes(kommen, gehen, pause_min)
+
+            diffs = []
+            if old_d["bereich"] != bereich_clean:
+                diffs.append(f"Bereich: {old_d['bereich']} -> {bereich_clean}")
+            if old_d["entry_type"] != entry_type:
+                diffs.append(f"Typ: {old_d['entry_type']} -> {entry_type}")
+            if (old_d["kommen"] or "") != kommen:
+                diffs.append(f"Kommen: {old_d['kommen'] or '-'} -> {kommen or '-'}")
+            if (old_d["gehen"] or "") != gehen:
+                diffs.append(f"Gehen: {old_d['gehen'] or '-'} -> {gehen or '-'}")
+            if int(old_d["pause_min"] or 0) != pause_min:
+                diffs.append(f"Pause: {old_d['pause_min']} Min -> {pause_min} Min")
+            if (old_d["absence_type"] or "") != absence_type:
+                diffs.append(f"Abwesenheit: {old_d['absence_type'] or '-'} -> {absence_type or '-'}")
+
+            if not diffs:
+                return True, "Keine Änderungen festgestellt."
+
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                """
+                UPDATE time_entries
+                SET bereich = ?, entry_type = ?, kommen = ?, gehen = ?,
+                    pause_min = ?, absence_type = ?, net_minutes = ?,
+                    is_modified = 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (bereich_clean, entry_type, kommen, gehen, pause_min, absence_type, net_min, now, entry_id),
+            )
+
+            after_d = {
+                "work_date": old_d["work_date"],
+                "bereich": bereich_clean,
+                "entry_type": entry_type,
+                "kommen": kommen,
+                "gehen": gehen,
+                "pause_min": pause_min,
+                "absence_type": absence_type,
+                "net_minutes": net_min,
+            }
+            target_label = f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']} ({old_d['work_date']})"
+            self._write_audit(
+                conn,
+                actor_username,
+                "ENTRY_UPDATE",
+                "time_entry",
+                entry_id,
+                target_label,
+                "; ".join(diffs),
+                old_d,
+                after_d,
+            )
+        return True, "Änderung gespeichert, im Audit-Log erfasst und gelb markiert."
+
+    def delete_time_entries_audited(
+        self, actor_username: str, entry_ids: List[int]
+    ) -> Tuple[int, str]:
+        if not entry_ids:
+            return 0, "Keine Datensätze zum Löschen ausgewählt."
+        deleted = 0
+        with self._connect() as conn:
+            for eid in entry_ids:
+                old = conn.execute(
+                    """
+                    SELECT t.*, e.pos_nr, e.nachname, e.vorname
+                    FROM time_entries t
+                    JOIN employees e ON e.id = t.employee_id
+                    WHERE t.id = ?
+                    """,
+                    (eid,),
+                ).fetchone()
+                if not old:
+                    continue
+                old_d = dict(old)
+                if old_d["entry_type"] == "ABSENCE":
+                    desc = f"Abwesenheit '{old_d['absence_type']}' ({old_d['bereich']})"
+                else:
+                    desc = (
+                        f"Dienst {old_d['bereich']} ({old_d['kommen'] or '-'} bis "
+                        f"{old_d['gehen'] or '-'}, Pause {old_d['pause_min']} Min)"
+                    )
+
+                conn.execute("DELETE FROM time_entries WHERE id = ?", (eid,))
+                target_label = f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']} ({old_d['work_date']})"
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "ENTRY_DELETE",
+                    "time_entry",
+                    eid,
+                    target_label,
+                    f"Endgültig gelöscht: {desc}",
+                    old_d,
+                    None,
+                )
+                deleted += 1
+        return deleted, f"{deleted} Datensatz/Datensätze endgültig gelöscht und im Audit-Log protokolliert."
+
+    # ---------------- MONATSUEBERSICHT ----------------
+
+    def get_monthly_matrix(self, year: int, month: int) -> List[Dict[str, Any]]:
+        prefix = f"{year:04d}-{month:02d}-"
+        employees = self.list_employees(include_inactive=False)
+
+        with self._connect() as conn:
+            entries = conn.execute(
+                """
+                SELECT * FROM time_entries
+                WHERE work_date LIKE ?
+                ORDER BY work_date ASC, id ASC
+                """,
+                (prefix + "%",),
+            ).fetchall()
+
+        by_emp: Dict[int, List[Dict[str, Any]]] = {}
+        for r in entries:
+            by_emp.setdefault(r["employee_id"], []).append(dict(r))
+
+        matrix_rows: List[Dict[str, Any]] = []
+
+        for emp in employees:
+            eid = emp["id"]
+            emp_entries = by_emp.get(eid, [])
+            used_bereiche = sorted({e["bereich"] for e in emp_entries})
+            if not used_bereiche:
+                used_bereiche = [emp["default_bereich"]]
+
+            for ber in used_bereiche:
+                ber_entries = [e for e in emp_entries if e["bereich"] == ber]
+                days: Dict[int, Dict[str, Any]] = {}
+                total_minutes = 0
+
+                for e in ber_entries:
+                    day_num = int(e["work_date"].split("-")[2])
+                    cell = days.setdefault(
+                        day_num,
+                        {"minutes": 0, "labels": [], "is_modified": False, "entries": []},
+                    )
+                    cell["entries"].append(e)
+                    if e["is_modified"]:
+                        cell["is_modified"] = True
+
+                    if e["entry_type"] == "ABSENCE":
+                        kuerzel = ABWESENHEITS_KUERZEL.get(e["absence_type"], e["absence_type"])
+                        cell["labels"].append(kuerzel)
+                        cell["minutes"] += int(e["net_minutes"] or 0)
+                        total_minutes += int(e["net_minutes"] or 0)
+                    else:
+                        mins = int(e["net_minutes"] or 0)
+                        cell["minutes"] += mins
+                        total_minutes += mins
+
+                day_display: Dict[int, str] = {}
+                day_modified: Dict[int, bool] = {}
+                for d_num, c_data in days.items():
+                    day_modified[d_num] = c_data["is_modified"]
+                    if c_data["labels"] and c_data["minutes"] == 0:
+                        day_display[d_num] = "/".join(c_data["labels"])
+                    elif c_data["labels"]:
+                        hrs = format_minutes_as_hours(c_data["minutes"])
+                        day_display[d_num] = f"{'/'.join(c_data['labels'])} ({hrs})"
+                    elif c_data["minutes"] > 0:
+                        day_display[d_num] = format_minutes_as_hours(c_data["minutes"])
+                    else:
+                        day_display[d_num] = "offen"
+
+                matrix_rows.append(
+                    {
+                        "employee_id": eid,
+                        "pos_nr": emp["pos_nr"],
+                        "nachname": emp["nachname"],
+                        "vorname": emp["vorname"],
+                        "bereich": ber,
+                        "is_secondary_row": ber != emp["default_bereich"],
+                        "days": day_display,
+                        "day_modified": day_modified,
+                        "total_minutes": total_minutes,
+                        "total_hours_str": format_minutes_as_hours(total_minutes),
+                    }
+                )
+
+        return matrix_rows
+
+    def clear_modified_flags_for_month(
+        self, actor_username: str, year: int, month: int
+    ) -> int:
+        prefix = f"{year:04d}-{month:02d}-"
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE time_entries SET is_modified = 0 WHERE work_date LIKE ? AND is_modified = 1",
+                (prefix + "%",),
+            )
+            cnt = cur.rowcount
+            if cnt > 0:
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "FLAGS_CLEARED",
+                    "month",
+                    None,
+                    f"Monat {month:02d}/{year}",
+                    f"{cnt} gelbe Änderungs-Markierungen durch Admin freigegeben/zurückgesetzt",
+                )
+        return cnt
+
+    # ---------------- AUDIT-LOG ----------------
+
+    def list_audit_logs(self, limit: int = 300, search: str = "") -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if search.strip():
+                q = f"%{search.strip()}%"
+                rows = conn.execute(
+                    """
+                    SELECT * FROM audit_log
+                    WHERE username LIKE ? OR target_label LIKE ? OR diff_summary LIKE ? OR action LIKE ?
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (q, q, q, q, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [dict(r) for r in rows]
