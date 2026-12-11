@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.4.0"
+APP_VERSION = "v1.4.2"
 
 GERMAN_STATES = [
     "Bundeseinheitlich (Bund)",

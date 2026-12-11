@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -45,7 +46,7 @@ from config import (
 from database import DatabaseRepository, format_minutes_as_hours
 from holidays_util import get_holiday_dates_for_month
 from pdf_export import export_employee_pdf, export_monthly_pdf, print_pdf_to_printer
-from qr_util import export_all_qr_zip
+from qr_util import export_qr_strip_pdf
 from ui_dialogs import (
     AuthSessionManager,
     BulkAbsenceDialog,
@@ -329,6 +330,8 @@ class MainWindow(QMainWindow):
 
         if index == 0:
             self.refresh_daily_view()
+            if hasattr(self, "qr_scan_input"):
+                self.qr_scan_input.setFocus()
         elif index == 1:
             self.refresh_monthly_view()
         elif index == 2:
@@ -411,20 +414,28 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(top)
 
+        scan_bar = QHBoxLayout()
+        scan_lbl = QLabel("QR-Scan (Kommen/Gehen):")
+        scan_lbl.setStyleSheet("font-weight: 600; color: #1E3A8A;")
+        scan_bar.addWidget(scan_lbl)
+
+        self.qr_scan_input = QLineEdit()
+        self.qr_scan_input.setPlaceholderText("QR-Code hier scannen (Enter) – 1. Scan Kommen, 2. Scan Gehen...")
+        self.qr_scan_input.setFixedWidth(360)
+        self.qr_scan_input.returnPressed.connect(self._on_qr_scan_enter)
+        scan_bar.addWidget(self.qr_scan_input)
+
+        self.scan_status_lbl = QLabel("Scanner bereit.")
+        self.scan_status_lbl.setStyleSheet("color: #475569; font-weight: 600; padding-left: 8px;")
+        scan_bar.addWidget(self.scan_status_lbl, 1)
+        layout.addLayout(scan_bar)
+
         fbar = QHBoxLayout()
         self.daily_search = QLineEdit()
-        self.daily_search.setPlaceholderText("Suche Name oder Personal-Nr. / QR-Scan...")
-        self.daily_search.setFixedWidth(280)
+        self.daily_search.setPlaceholderText("Tabelle filtern (Name oder Personal-Nr.)...")
+        self.daily_search.setFixedWidth(260)
         self.daily_search.textChanged.connect(self.refresh_daily_view)
-        self.daily_search.returnPressed.connect(self._on_daily_search_enter)
         fbar.addWidget(self.daily_search)
-
-        self.qr_find_only_chk = QCheckBox("Scan")
-        self.qr_find_only_chk.setToolTip(
-            "Standard (aus): QR-Scan stempelt automatisch Kommen/Gehen.\n"
-            "Aktiv (an): QR-Scan sucht anhand der Personalnummer den Mitarbeiter in der Liste."
-        )
-        fbar.addWidget(self.qr_find_only_chk)
 
         self.daily_pills_layout = QHBoxLayout()
         self.daily_pills_layout.setSpacing(6)
@@ -502,32 +513,30 @@ class MainWindow(QMainWindow):
         layout.addWidget(splitter, 1)
         return page
 
-    def _on_daily_search_enter(self) -> None:
-        raw = self.daily_search.text().strip()
+    def _on_qr_scan_enter(self) -> None:
+        raw = self.qr_scan_input.text().strip()
+        self.qr_scan_input.clear()
         if not raw:
-            return
-        if self.qr_find_only_chk.isChecked():
-            # Scan-Modus fuer Personalsuche: Mitarbeiter selektieren und hervorheben
-            emp = self.repo.find_employee_by_pos_nr(raw)
-            if emp:
-                self.daily_search.setText(emp["pos_nr"])
-                for r in range(self.daily_emp_table.rowCount()):
-                    item_pnr = self.daily_emp_table.item(r, 1)
-                    if item_pnr and item_pnr.text().strip().lower() == emp["pos_nr"].strip().lower():
-                        self.daily_emp_table.selectRow(r)
-                        self.daily_emp_table.scrollToItem(item_pnr)
-                        break
+            self.qr_scan_input.setFocus()
             return
 
-        # Standard: QR-Scan loest Kommen/Gehen aus
         work_date = self.daily_date.date().toString("yyyy-MM-dd")
-        ok, msg = self.repo.scan_clock_toggle(raw, work_date=work_date)
-        self.daily_search.clear()
+        status, msg = self.repo.scan_clock_toggle(raw, work_date=work_date)
         self.refresh_daily_view()
-        if ok:
-            QMessageBox.information(self, "QR-Stempelung", msg)
+
+        if status == "ok":
+            self.scan_status_lbl.setStyleSheet("color: #15803D; font-weight: 600; padding-left: 8px;")
+            self.scan_status_lbl.setText(msg)
+        elif status == "manual":
+            self.scan_status_lbl.setStyleSheet("color: #B45309; font-weight: 600; padding-left: 8px;")
+            self.scan_status_lbl.setText(msg)
+            QMessageBox.information(self, "Manueller Eingriff erforderlich", msg)
         else:
+            self.scan_status_lbl.setStyleSheet("color: #B91C1C; font-weight: 600; padding-left: 8px;")
+            self.scan_status_lbl.setText(msg)
             QMessageBox.warning(self, "QR-Stempelung", msg)
+
+        self.qr_scan_input.setFocus()
 
     def _set_daily_filter(self, key: str) -> None:
         self.current_bereich_filter = key
@@ -1086,7 +1095,7 @@ class MainWindow(QMainWindow):
         year = int(self.year_combo.currentData())
         month = int(self.month_combo.currentData())
         entries = self.repo.get_entries_for_employee_month(emp["id"], year, month)
-        state = self.repo.get_state_for_location(emp.get("location_name") or "")
+        state = self.repo.get_state_for_department(emp.get("default_bereich") or "")
 
         safe_name = f"{emp['nachname']}_{emp['vorname']}".replace(" ", "_")
         default_name = f"Arbeitszeitnachweis_{safe_name}_{year}_{month:02d}.pdf"
@@ -1111,10 +1120,10 @@ class MainWindow(QMainWindow):
         top.addWidget(title)
         top.addStretch()
 
-        btn_qr_zip = QPushButton("Alle QR-Streifen (ZIP)")
-        btn_qr_zip.setObjectName("SecondaryBtn")
-        btn_qr_zip.clicked.connect(self._emp_export_all_qr_zip)
-        top.addWidget(btn_qr_zip)
+        btn_qr_pdf = QPushButton("QR-Streifen PDF (Auswahl)")
+        btn_qr_pdf.setObjectName("SecondaryBtn")
+        btn_qr_pdf.clicked.connect(self._emp_export_selected_qr_pdf)
+        top.addWidget(btn_qr_pdf)
 
         btn_csv = QPushButton("CSV importieren (Login)")
         btn_csv.setObjectName("PrimaryBtn")
@@ -1146,16 +1155,26 @@ class MainWindow(QMainWindow):
         fbar.addWidget(self.emp_search)
         fbar.addStretch()
 
-        fbar.addWidget(QLabel("QR-Bandbreite:"))
+        fbar.addWidget(QLabel("TZe-Band:"))
         self.qr_batch_tape_cb = QComboBox()
         self.qr_batch_tape_cb.addItems(["12 mm", "18 mm", "24 mm"])
-        self.qr_batch_tape_cb.setCurrentText("24 mm")
+        self.qr_batch_tape_cb.setCurrentText("12 mm")
         fbar.addWidget(self.qr_batch_tape_cb)
+
+        fbar.addWidget(QLabel("Abstand:"))
+        self.qr_gap_spin = QDoubleSpinBox()
+        self.qr_gap_spin.setRange(2.0, 50.0)
+        self.qr_gap_spin.setSingleStep(1.0)
+        self.qr_gap_spin.setDecimals(0)
+        self.qr_gap_spin.setValue(10.0)
+        self.qr_gap_spin.setSuffix(" mm")
+        self.qr_gap_spin.setFixedWidth(82)
+        fbar.addWidget(self.qr_gap_spin)
         layout.addLayout(fbar)
 
         self.emp_table = QTableWidget(0, 8)
         self.emp_table.setHorizontalHeaderLabels(
-            ["Löschen", "PNr", "Nachname", "Vorname", "Wochenstd.", "Abw.-Std.", "Standort", "Standard-Bereich"]
+            ["Auswahl", "PNr", "Nachname", "Vorname", "Wochenstd.", "Abw.-Std.", "Standort", "Standard-Bereich"]
         )
         self.emp_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.emp_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
@@ -1195,21 +1214,37 @@ class MainWindow(QMainWindow):
 
         self._apply_saved_header_state("emp_table", self.emp_table.horizontalHeader())
 
-    def _emp_export_all_qr_zip(self) -> None:
-        emps = self.repo.list_employees(include_inactive=False)
-        if not emps:
-            QMessageBox.information(self, "Keine Mitarbeiter", "Es sind keine aktiven Mitarbeiter vorhanden.")
+    def _emp_export_selected_qr_pdf(self) -> None:
+        selected_emps = []
+        for r in range(self.emp_table.rowCount()):
+            chk = self.emp_table.cellWidget(r, 0)
+            if isinstance(chk, QCheckBox) and chk.isChecked():
+                pnr_item = self.emp_table.item(r, 1)
+                if pnr_item and pnr_item.data(Qt.UserRole):
+                    selected_emps.append(pnr_item.data(Qt.UserRole))
+        if not selected_emps:
+            QMessageBox.information(
+                self,
+                "Auswahl fehlt",
+                "Bitte zuerst die gewünschten Mitarbeiter in der Spalte 'Auswahl' anhaken.",
+            )
             return
-        tape_mm = int(self.qr_batch_tape_cb.currentText().replace("mm", "").strip() or "24")
-        default_name = f"QR_Etiketten_Alle_{tape_mm}mm.zip"
-        out_path, _ = QFileDialog.getSaveFileName(self, "Alle QR-Streifen als ZIP speichern", default_name, "ZIP-Archiv (*.zip)")
+        tape_mm = float(self.qr_batch_tape_cb.currentText().replace("mm", "").strip() or "12")
+        gap_mm = float(self.qr_gap_spin.value())
+        default_name = f"QR_Streifen_{int(tape_mm)}mm_{len(selected_emps)}MA.pdf"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "QR-Streifen als PDF speichern",
+            default_name,
+            "PDF-Dokument (*.pdf)",
+        )
         if not out_path:
             return
-        ok, msg = export_all_qr_zip(emps, out_path, tape_mm=tape_mm)
+        ok, msg = export_qr_strip_pdf(selected_emps, out_path, tape_mm=tape_mm, gap_mm=gap_mm)
         if ok:
-            QMessageBox.information(self, "QR-Etiketten (ZIP)", msg)
+            QMessageBox.information(self, "QR-Streifen PDF", msg)
         else:
-            QMessageBox.warning(self, "QR-Etiketten (ZIP)", msg)
+            QMessageBox.warning(self, "QR-Streifen PDF", msg)
 
     def _emp_import_csv(self) -> None:
         user = self.auth.require_auth(self, "Für den CSV-Import ist eine Benutzer-Anmeldung erforderlich.", require_admin=False)
@@ -1554,8 +1589,8 @@ class MainWindow(QMainWindow):
         dep_head.addWidget(btn_del_dep)
         layout.addLayout(dep_head)
 
-        self.dept_table = QTableWidget(0, 3)
-        self.dept_table.setHorizontalHeaderLabels(["Bereich / Mitarbeiter-Art", "Reihenfolge", "Angelegt am"])
+        self.dept_table = QTableWidget(0, 4)
+        self.dept_table.setHorizontalHeaderLabels(["Bereich / Mitarbeiter-Art", "Standort", "Bundesland (Feiertage)", "Reihenfolge"])
         self.dept_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.dept_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.dept_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1586,9 +1621,12 @@ class MainWindow(QMainWindow):
         for r, d in enumerate(depts):
             item = QTableWidgetItem(d["name"])
             item.setData(Qt.UserRole, d)
+            loc_name = (d.get("location_name") or "Chemnitz").strip()
+            bl_name = self.repo.get_state_for_location(loc_name)
             self.dept_table.setItem(r, 0, item)
-            self.dept_table.setItem(r, 1, QTableWidgetItem(str(d["sort_order"])))
-            self.dept_table.setItem(r, 2, QTableWidgetItem(d["created_at"]))
+            self.dept_table.setItem(r, 1, QTableWidgetItem(loc_name))
+            self.dept_table.setItem(r, 2, QTableWidgetItem(bl_name))
+            self.dept_table.setItem(r, 3, QTableWidgetItem(str(d["sort_order"])))
         self._apply_saved_header_state("dept_table", self.dept_table.horizontalHeader())
 
     def _settings_add_loc(self) -> None:
@@ -1717,10 +1755,14 @@ class MainWindow(QMainWindow):
         self._update_session_badge()
         if not admin:
             return
-        name, ok = QInputDialog.getText(self, "Neuer Bereich", "Name des neuen Bereichs (z. B. Fahrer, Küche, GWT, GBA, Lager):")
+        name, ok = QInputDialog.getText(self, "Neuer Bereich", "Name des neuen Bereichs (z. B. GWT-DD, GBA-C, Lager):")
         if not ok or not name.strip():
             return
-        _, msg = self.repo.create_department(admin["username"], name)
+        locs = self.repo.get_location_names()
+        loc_name, ok = QInputDialog.getItem(self, "Standort zuordnen", f"Standort (für Feiertage) für '{name.strip()}':", locs, 0, False)
+        if not ok:
+            return
+        _, msg = self.repo.create_department(admin["username"], name, location_name=loc_name)
         self.refresh_settings_view()
         QMessageBox.information(self, "Bereiche", msg)
 
@@ -1730,14 +1772,20 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Hinweis", "Bitte zuerst einen Bereich in der Liste auswählen.")
             return
         dept = self.dept_table.item(row, 0).data(Qt.UserRole)
-        admin = self.auth.require_auth(self, "Bereiche umbenennen darf nur ein Administrator.", require_admin=True)
+        admin = self.auth.require_auth(self, "Bereiche bearbeiten darf nur ein Administrator.", require_admin=True)
         self._update_session_badge()
         if not admin:
             return
-        new_name, ok = QInputDialog.getText(self, "Bereich umbenennen", f"Neuer Name für '{dept['name']}':", text=dept["name"])
+        new_name, ok = QInputDialog.getText(self, "Bereich bearbeiten", f"Name für '{dept['name']}':", text=dept["name"])
         if not ok or not new_name.strip():
             return
-        _, msg = self.repo.rename_department(admin["username"], dept["id"], new_name)
+        locs = self.repo.get_location_names()
+        cur_loc = (dept.get("location_name") or "Chemnitz").strip()
+        idx = locs.index(cur_loc) if cur_loc in locs else 0
+        new_loc, ok = QInputDialog.getItem(self, "Standort zuordnen", f"Standort (für Feiertage) für '{new_name.strip()}':", locs, idx, False)
+        if not ok:
+            return
+        _, msg = self.repo.rename_department(admin["username"], dept["id"], new_name, new_location_name=new_loc)
         self.refresh_settings_view()
         QMessageBox.information(self, "Bereiche", msg)
 

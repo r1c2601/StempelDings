@@ -54,7 +54,7 @@ def export_monthly_pdf(
     weekend_days = {
         d for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() >= 5
     }
-    hol_days = get_holiday_dates_for_month(year, month, state=state)
+    # Feiertage werden pro Zeile anhand des jeweiligen Bereichs-Standorts/Bundeslands markiert
 
     doc = SimpleDocTemplate(
         output_path,
@@ -82,7 +82,9 @@ def export_monthly_pdf(
     table_data = [header]
 
     yellow_cells = []
+    holiday_cells = []
     for r_idx, r in enumerate(rows, start=1):
+        row_hols = set(r.get("holiday_days") or [])
         line = [
             r["pos_nr"],
             f"{r['nachname']}, {r['vorname']}",
@@ -93,6 +95,8 @@ def export_monthly_pdf(
             line.append(val)
             if r["day_modified"].get(d, False):
                 yellow_cells.append((2 + d, r_idx))
+            elif d in row_hols:
+                holiday_cells.append((2 + d, r_idx))
         line.append(r["total_hours_str"])
         line.append(r.get("soll_hours_str", "—"))
         line.append(r.get("diff_hours_str", "—"))
@@ -117,9 +121,8 @@ def export_monthly_pdf(
         col_i = 2 + d
         style_cmds.append(("BACKGROUND", (col_i, 0), (col_i, len(rows)), colors.HexColor("#F1F5F9")))
 
-    for d in hol_days:
-        col_i = 2 + d
-        style_cmds.append(("BACKGROUND", (col_i, 0), (col_i, len(rows)), colors.HexColor("#DBEAFE")))
+    for col_i, row_i in holiday_cells:
+        style_cmds.append(("BACKGROUND", (col_i, row_i), (col_i, row_i), colors.HexColor("#DBEAFE")))
 
     for col_i, row_i in yellow_cells:
         style_cmds.append(("BACKGROUND", (col_i, row_i), (col_i, row_i), colors.HexColor("#FEF08A")))

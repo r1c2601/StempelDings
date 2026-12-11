@@ -145,6 +145,7 @@ class DatabaseRepository:
                 CREATE TABLE IF NOT EXISTS departments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
+                    location_name TEXT NOT NULL DEFAULT 'Chemnitz',
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
@@ -232,6 +233,12 @@ class DatabaseRepository:
             emp_cols = {row["name"] for row in conn.execute("PRAGMA table_info(employees)").fetchall()}
             if "location_name" not in emp_cols:
                 conn.execute("ALTER TABLE employees ADD COLUMN location_name TEXT NOT NULL DEFAULT 'Chemnitz'")
+            conn.execute("UPDATE employees SET location_name = 'Chemnitz' WHERE location_name IS NULL OR TRIM(location_name) = ''")
+
+            dept_cols = {row["name"] for row in conn.execute("PRAGMA table_info(departments)").fetchall()}
+            if "location_name" not in dept_cols:
+                conn.execute("ALTER TABLE departments ADD COLUMN location_name TEXT NOT NULL DEFAULT 'Chemnitz'")
+            conn.execute("UPDATE departments SET location_name = 'Chemnitz' WHERE location_name IS NULL OR TRIM(location_name) = ''")
 
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -386,7 +393,23 @@ class DatabaseRepository:
         conn.execute("INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)", (clean, max_ord + 1, now))
         return clean
 
-    def create_department(self, actor_username: str, name: str) -> Tuple[bool, str]:
+    def get_location_for_department(self, dept_name: str) -> str:
+        clean = (dept_name or "").strip()
+        with self._connect() as conn:
+            if clean:
+                row = conn.execute(
+                    "SELECT location_name FROM departments WHERE LOWER(name) = LOWER(?)",
+                    (clean,),
+                ).fetchone()
+                if row and (row["location_name"] or "").strip():
+                    return row["location_name"].strip()
+        return "Chemnitz"
+
+    def get_state_for_department(self, dept_name: str) -> str:
+        loc = self.get_location_for_department(dept_name)
+        return self.get_state_for_location(loc)
+
+    def create_department(self, actor_username: str, name: str, location_name: str = "Chemnitz") -> Tuple[bool, str]:
         name = name.strip()
         if not name:
             return False, "Der Bereichsname darf nicht leer sein."
@@ -396,10 +419,11 @@ class DatabaseRepository:
                 dup = conn.execute("SELECT id FROM departments WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
                 if dup:
                     return False, f"Der Bereich '{name}' existiert bereits."
+                loc = self._ensure_location_exists(conn, location_name or "Chemnitz")
                 max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM departments").fetchone()["m"]
                 cur = conn.execute(
-                    "INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)",
-                    (name, max_ord + 1, now),
+                    "INSERT INTO departments (name, location_name, sort_order, created_at) VALUES (?, ?, ?, ?)",
+                    (name, loc, max_ord + 1, now),
                 )
                 self._write_audit(
                     conn,
@@ -408,13 +432,19 @@ class DatabaseRepository:
                     "department",
                     cur.lastrowid,
                     name,
-                    f"Neuer Bereich / Mitarbeiter-Art angelegt: '{name}'",
+                    f"Neuer Bereich angelegt: '{name}' (Standort: {loc})",
                 )
-            return True, f"Bereich '{name}' wurde angelegt."
+            return True, f"Bereich '{name}' (Standort: {loc}) wurde angelegt."
         except sqlite3.IntegrityError:
             return False, f"Der Bereich '{name}' existiert bereits."
 
-    def rename_department(self, actor_username: str, dept_id: int, new_name: str) -> Tuple[bool, str]:
+    def rename_department(
+        self,
+        actor_username: str,
+        dept_id: int,
+        new_name: str,
+        new_location_name: Optional[str] = None,
+    ) -> Tuple[bool, str]:
         new_name = new_name.strip()
         if not new_name:
             return False, "Der neue Name darf nicht leer sein."
@@ -423,14 +453,19 @@ class DatabaseRepository:
             if not old:
                 return False, "Bereich nicht gefunden."
             old_name = old["name"]
-            if old_name == new_name:
+            old_loc = (old["location_name"] or "Chemnitz").strip()
+            target_loc = self._ensure_location_exists(conn, new_location_name) if new_location_name else old_loc
+            if old_name == new_name and old_loc == target_loc:
                 return True, "Keine Änderung vorgenommen."
             dup = conn.execute("SELECT id FROM departments WHERE LOWER(name) = LOWER(?) AND id != ?", (new_name, dept_id)).fetchone()
             if dup:
                 return False, f"Ein anderer Bereich heißt bereits '{new_name}'."
-            conn.execute("UPDATE departments SET name = ? WHERE id = ?", (new_name, dept_id))
-            emp_cnt = conn.execute("UPDATE employees SET default_bereich = ? WHERE default_bereich = ?", (new_name, old_name)).rowcount
-            entry_cnt = conn.execute("UPDATE time_entries SET bereich = ? WHERE bereich = ?", (new_name, old_name)).rowcount
+            conn.execute("UPDATE departments SET name = ?, location_name = ? WHERE id = ?", (new_name, target_loc, dept_id))
+            emp_cnt = 0
+            entry_cnt = 0
+            if old_name != new_name:
+                emp_cnt = conn.execute("UPDATE employees SET default_bereich = ? WHERE default_bereich = ?", (new_name, old_name)).rowcount
+                entry_cnt = conn.execute("UPDATE time_entries SET bereich = ? WHERE bereich = ?", (new_name, old_name)).rowcount
             self._write_audit(
                 conn,
                 actor_username,
@@ -438,11 +473,11 @@ class DatabaseRepository:
                 "department",
                 dept_id,
                 f"{old_name} -> {new_name}",
-                f"Bereich umbenannt: '{old_name}' -> '{new_name}' ({emp_cnt} MA, {entry_cnt} Buchungen aktualisiert)",
-                {"name": old_name},
-                {"name": new_name},
+                f"Bereich aktualisiert: '{old_name} ({old_loc})' -> '{new_name} ({target_loc})' ({emp_cnt} MA, {entry_cnt} Buchungen aktualisiert)",
+                {"name": old_name, "location_name": old_loc},
+                {"name": new_name, "location_name": target_loc},
             )
-        return True, f"Bereich '{old_name}' wurde erfolgreich in '{new_name}' umbenannt."
+        return True, f"Bereich '{new_name}' (Standort: {target_loc}) gespeichert."
 
     def delete_department(self, actor_username: str, dept_id: int) -> Tuple[bool, str]:
         with self._connect() as conn:
@@ -958,33 +993,34 @@ class DatabaseRepository:
                 return f"Überschneidung mit bestehendem Dienst ({r['bereich']} {r['kommen']}-{r['gehen']})."
         return None
 
-    def scan_clock_toggle(self, pos_nr: str, work_date: Optional[str] = None) -> Tuple[bool, str]:
+    def scan_clock_toggle(self, pos_nr: str, work_date: Optional[str] = None) -> Tuple[str, str]:
+        """
+        Tages-Scan-Regel:
+        - 1. Scan am Tag: bucht KOMMEN im Standardbereich des Mitarbeiters.
+        - 2. Scan am Tag (bei 1 offenem Dienst): bucht GEHEN.
+        - Ab dem 3. Scan am selben Tag: keine automatische Buchung -> manueller Eingriff erforderlich.
+        Rueckgabe: (status, message) mit status in ('ok', 'manual', 'error').
+        """
         emp = self.find_employee_by_pos_nr(pos_nr)
         if not emp:
-            return False, f"Kein aktiver Mitarbeiter mit Personal-Nr. '{pos_nr.strip()}' gefunden."
+            return "error", f"Kein aktiver Mitarbeiter mit Personal-Nr. '{pos_nr.strip()}' gefunden."
         eid = emp["id"]
         d_str = work_date or datetime.now().strftime("%Y-%m-%d")
         now_hm = datetime.now().strftime("%H:%M")
         now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        full_name = f"{emp['nachname']}, {emp['vorname']} (PNr {emp['pos_nr']})"
 
         with self._connect() as conn:
-            open_row = conn.execute(
+            day_shifts = conn.execute(
                 """
                 SELECT * FROM time_entries
-                WHERE employee_id = ? AND entry_type = 'SHIFT' AND (gehen IS NULL OR TRIM(gehen) = '')
-                ORDER BY id DESC LIMIT 1
+                WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'
+                ORDER BY id ASC
                 """,
-                (eid,),
-            ).fetchone()
-            if open_row:
-                net_min = calc_net_minutes(open_row["kommen"], now_hm, int(open_row["pause_min"] or 0))
-                conn.execute(
-                    "UPDATE time_entries SET gehen = ?, net_minutes = ?, updated_at = ? WHERE id = ?",
-                    (now_hm, net_min, now_ts, open_row["id"]),
-                )
-                self._recalc_day_special_entries(conn, eid, open_row["work_date"])
-                return True, f"GEHEN gestempelt ({now_hm}): {emp['nachname']}, {emp['vorname']} ({open_row['bereich']})"
-            else:
+                (eid, d_str),
+            ).fetchall()
+
+            if len(day_shifts) == 0:
                 conn.execute(
                     """
                     INSERT INTO time_entries (
@@ -997,7 +1033,22 @@ class DatabaseRepository:
                     (eid, d_str, emp["default_bereich"], now_hm, now_ts, now_ts),
                 )
                 self._recalc_day_special_entries(conn, eid, d_str)
-                return True, f"KOMMEN gestempelt ({now_hm}): {emp['nachname']}, {emp['vorname']} ({emp['default_bereich']})"
+                return "ok", f"1. Scan (KOMMEN {now_hm}): {full_name} [{emp['default_bereich']}]"
+
+            if len(day_shifts) == 1 and not (day_shifts[0]["gehen"] or "").strip():
+                open_row = day_shifts[0]
+                net_min = calc_net_minutes(open_row["kommen"], now_hm, int(open_row["pause_min"] or 0))
+                conn.execute(
+                    "UPDATE time_entries SET gehen = ?, net_minutes = ?, updated_at = ? WHERE id = ?",
+                    (now_hm, net_min, now_ts, open_row["id"]),
+                )
+                self._recalc_day_special_entries(conn, eid, open_row["work_date"])
+                return "ok", f"2. Scan (GEHEN {now_hm}): {full_name} [{open_row['bereich']}]"
+
+            return (
+                "manual",
+                f"Manueller Eingriff erforderlich ({full_name}): Am {d_str} ist bereits ein abgeschlossener oder mehrfacher Dienst vorhanden. Ab dem 3. Scan bitte manuell buchen/prüfen.",
+            )
 
     def get_entries_for_date(self, work_date: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
@@ -1316,8 +1367,8 @@ class DatabaseRepository:
         for emp in employees:
             eid = emp["id"]
             emp_entries = by_emp.get(eid, [])
-            state = self.get_state_for_location(emp.get("location_name") or "")
-            hol_days = get_holiday_dates_for_month(year, month, state=state)
+            primary_loc = self.get_location_for_department(emp.get("default_bereich") or "")
+            state = self.get_state_for_location(primary_loc)
             workdays = count_workdays_in_month(year, month, state=state)
 
             non_standby_entries = [
@@ -1382,14 +1433,17 @@ class DatabaseRepository:
 
                 is_primary = (idx_b == 0)
                 is_standby_row = (row_kind == "STANDBY")
+                row_loc = self.get_location_for_department(emp.get("default_bereich") or "") if is_standby_row else self.get_location_for_department(row_label)
+                row_state = self.get_state_for_location(row_loc)
+                row_hol_days = get_holiday_dates_for_month(year, month, state=row_state)
                 matrix_rows.append(
                     {
                         "employee_id": eid,
                         "pos_nr": emp["pos_nr"],
                         "nachname": emp["nachname"],
                         "vorname": emp["vorname"],
-                        "location_name": emp.get("location_name") or "",
-                        "holiday_days": sorted(hol_days),
+                        "location_name": row_loc,
+                        "holiday_days": sorted(row_hol_days),
                         "bereich": row_label,
                         "is_secondary_row": not is_primary,
                         "is_standby_row": is_standby_row,
