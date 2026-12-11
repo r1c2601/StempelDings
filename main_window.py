@@ -421,8 +421,7 @@ class MainWindow(QMainWindow):
 
         self.qr_find_only_chk = QCheckBox("Scan")
         self.qr_find_only_chk.setToolTip(
-            "Standard (aus): QR-Scan stempelt automatisch Kommen/Gehen.
-"
+            "Standard (aus): QR-Scan stempelt automatisch Kommen/Gehen.\n"
             "Aktiv (an): QR-Scan sucht anhand der Personalnummer den Mitarbeiter in der Liste."
         )
         fbar.addWidget(self.qr_find_only_chk)
@@ -705,11 +704,7 @@ class MainWindow(QMainWindow):
                     ans = QMessageBox.question(
                         self,
                         "Zeitüberschneidung erkannt",
-                        "Hinweis bei der Erfassung:
-" + "
-".join(overlaps[:3]) + "
-
-Trotzdem so eintragen?",
+                        "Hinweis bei der Erfassung:\n" + "\n".join(overlaps[:3]) + "\n\nTrotzdem so eintragen?",
                     )
                     if ans != QMessageBox.Yes:
                         return
@@ -804,8 +799,7 @@ Trotzdem so eintragen?",
         reply = QMessageBox.question(
             self,
             "Endgültig löschen bestätigen",
-            f"{len(entry_ids)} Datensatz/Datensätze wirklich endgültig aus der Datenbank löschen?
-(Der Vorgang wird vollständig im Änderungsprotokoll gespeichert.)",
+            f"{len(entry_ids)} Datensatz/Datensätze wirklich endgültig aus der Datenbank löschen?\n(Der Vorgang wird vollständig im Änderungsprotokoll gespeichert.)",
         )
         if reply == QMessageBox.Yes:
             _, msg = self.repo.delete_time_entries_audited(user["username"], entry_ids)
@@ -1051,8 +1045,7 @@ Trotzdem so eintragen?",
         chosen_printer = self.printer_cb.currentText().strip()
         p_arg = None if chosen_printer in ("", "Standarddrucker") else chosen_printer
         _, p_msg = print_pdf_to_printer(pdf_path, printer_name=p_arg)
-        return f"
-{p_msg}"
+        return f"\n{p_msg}"
 
     def _month_clear_yellow_flags(self) -> None:
         year = int(self.year_combo.currentData())
@@ -1674,8 +1667,7 @@ Trotzdem so eintragen?",
                 f.write("ok")
             os.remove(probe_file)
         except Exception as exc:
-            QMessageBox.critical(self, "Pfad nicht beschreibbar/erreichbar", f"Zielordner konnte nicht geprüft werden:
-{exc}")
+            QMessageBox.critical(self, "Pfad nicht beschreibbar/erreichbar", f"Zielordner konnte nicht geprüft werden:\n{exc}")
             return
         if os.path.abspath(old_db_path) != os.path.abspath(target_db_path) and os.path.exists(old_db_path):
             if not os.path.exists(target_db_path):
@@ -1688,8 +1680,7 @@ Trotzdem so eintragen?",
                     try:
                         shutil.copy2(old_db_path, target_db_path)
                     except Exception as exc:
-                        QMessageBox.critical(self, "Kopieren fehlgeschlagen", f"Konnte Datenbank nicht kopieren:
-{exc}")
+                        QMessageBox.critical(self, "Kopieren fehlgeschlagen", f"Konnte Datenbank nicht kopieren:\n{exc}")
                         return
         save_path_config(new_dir, cfg["db_filename"])
         self.repo = DatabaseRepository(db_path=target_db_path)

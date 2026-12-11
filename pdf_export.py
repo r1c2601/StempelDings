@@ -16,7 +16,7 @@ from holidays_util import get_holiday_dates_for_month
 WEEKDAYS_DE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 
 
-def print_pdf_to_printer(pdf_path: str, printer_name: Optional[str] = None) -> Tuple_or_str := tuple[bool, str]:
+def print_pdf_to_printer(pdf_path: str, printer_name: Optional[str] = None) -> tuple[bool, str]:
     if not os.path.exists(pdf_path):
         return False, f"PDF-Datei nicht gefunden: {pdf_path}"
     try:
