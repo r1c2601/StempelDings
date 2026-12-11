@@ -1058,7 +1058,7 @@ class DatabaseRepository:
                 FROM time_entries t
                 JOIN employees e ON e.id = t.employee_id
                 WHERE t.work_date = ?
-                ORDER BY e.nachname COLLATE NOCASE, e.vorname COLLATE NOCASE, t.id ASC
+                ORDER BY t.updated_at DESC, t.id DESC
                 """,
                 (work_date,),
             ).fetchall()
