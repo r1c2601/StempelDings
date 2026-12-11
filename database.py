@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import ABWESENHEITS_KUERZEL, DEFAULT_APP_TITLE, DEFAULT_AREAS, resolve_db_path
+from holidays_util import get_german_holidays, get_holiday_dates_for_month
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -28,44 +29,94 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(candidate, stored_hash)
 
 
-def calc_net_minutes(kommen: str, gehen: str, pause_min: int) -> int:
-    if not kommen or not gehen:
-        return 0
+def _parse_hhmm(val: str) -> Optional[int]:
+    if not val or ":" not in val:
+        return None
+    parts = val.strip().split(":")
+    if len(parts) != 2:
+        return None
     try:
-        kh, km = map(int, kommen.strip().split(":"))
-        gh, gm = map(int, gehen.strip().split(":"))
-        start = kh * 60 + km
-        end = gh * 60 + gm
-        if end < start:
-            end += 24 * 60
-        return max(0, (end - start) - max(0, int(pause_min or 0)))
-    except Exception:
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except ValueError:
+        return None
+    return None
+
+
+def calc_net_minutes(kommen: str, gehen: str, pause_min: int) -> int:
+    s = _parse_hhmm(kommen)
+    e = _parse_hhmm(gehen)
+    if s is None or e is None:
         return 0
+    if e < s:
+        e += 24 * 60
+    return max(0, (e - s) - max(0, int(pause_min or 0)))
+
+
+def split_shift_minutes_across_midnight(work_date: str, kommen: str, gehen: str, pause_min: int) -> List[Tuple[str, int]]:
+    """
+    Teilt einen Dienst in Minuten pro Kalendertag auf (wichtig bei Einsaetzen/Schichten ueber 00:00).
+    """
+    s = _parse_hhmm(kommen)
+    e = _parse_hhmm(gehen)
+    if s is None or e is None:
+        return []
+    if e < s:
+        e += 24 * 60
+    pause = max(0, int(pause_min or 0))
+    total_gross = max(0, e - s)
+    if total_gross <= 0:
+        return []
+
+    base_dt = datetime.strptime(work_date, "%Y-%m-%d").date()
+    segments: List[Tuple[str, int]] = []
+    cur = s
+    while cur < e:
+        day_idx = cur // 1440
+        day_end = (day_idx + 1) * 1440
+        seg_end = min(e, day_end)
+        seg_len = seg_end - cur
+        d_str = (base_dt + timedelta(days=day_idx)).strftime("%Y-%m-%d")
+        segments.append((d_str, seg_len))
+        cur = seg_end
+
+    # Pause proportional oder ab Start abziehen
+    rem_pause = pause
+    out: List[Tuple[str, int]] = []
+    for d_str, seg_len in segments:
+        ded = min(seg_len, rem_pause)
+        rem_pause -= ded
+        net_seg = max(0, seg_len - ded)
+        if net_seg > 0:
+            out.append((d_str, net_seg))
+    return out
 
 
 def format_minutes_as_hours(minutes: int) -> str:
-    hours = minutes / 60.0
-    return f"{hours:.2f}".replace(".", ",")
+    mins = max(0, int(minutes or 0))
+    return f"{mins // 60:02d}:{mins % 60:02d}"
 
 
 def format_hours_signed(hours: float) -> str:
-    sign = "+" if hours > 0.004 else ""
-    return f"{sign}{hours:.2f}".replace(".", ",")
+    total_mins = int(round(float(hours or 0.0) * 60))
+    sign = "+" if total_mins > 0 else ("-" if total_mins < 0 else "")
+    am = abs(total_mins)
+    return f"{sign}{am // 60:02d}:{am % 60:02d}"
 
 
-def count_workdays_in_month(year: int, month: int) -> int:
+def count_workdays_in_month(year: int, month: int, state: str = "Bundeseinheitlich (Bund)") -> int:
     days_in_month = calendar.monthrange(year, month)[1]
-    return sum(1 for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() < 5)
+    hol_days = get_holiday_dates_for_month(year, month, state=state)
+    return sum(
+        1 for d in range(1, days_in_month + 1)
+        if datetime(year, month, d).weekday() < 5 and d not in hol_days
+    )
 
 
 class DatabaseRepository:
-    """
-    Zentrale Datenzugriffsschicht (Repository).
-    SQLite (WAL-Modus + Indizes) mit automatischer Schema-Migration.
-    """
-
     def __init__(self, db_path: Optional[str] = None):
-        self.startup_warning = ''
+        self.startup_warning = ""
         if db_path is None:
             db_path, is_fb, warn = resolve_db_path()
             if is_fb:
@@ -78,7 +129,7 @@ class DatabaseRepository:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
-        is_unc = str(self.db_path).startswith("\\\\") or str(self.db_path).startswith("//")
+        is_unc = str(self.db_path).startswith("\\") or str(self.db_path).startswith("//")
         conn.execute("PRAGMA journal_mode = DELETE;" if is_unc else "PRAGMA journal_mode = WAL;")
         return conn
 
@@ -94,6 +145,14 @@ class DatabaseRepository:
                 CREATE TABLE IF NOT EXISTS departments (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS locations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    bundesland TEXT NOT NULL DEFAULT 'Sachsen',
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
@@ -116,6 +175,7 @@ class DatabaseRepository:
                     wochenstunden REAL NOT NULL DEFAULT 40.0,
                     abwesenheitsstunden REAL NOT NULL DEFAULT 8.0,
                     default_bereich TEXT NOT NULL,
+                    location_name TEXT NOT NULL DEFAULT 'Chemnitz',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
@@ -165,10 +225,13 @@ class DatabaseRepository:
                 """
             )
 
-            # Automatische Migration von v1.1 -> v1.2 (Spalte 'note' nachruesten, falls fehlt)
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(time_entries)").fetchall()}
             if "note" not in cols:
                 conn.execute("ALTER TABLE time_entries ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+
+            emp_cols = {row["name"] for row in conn.execute("PRAGMA table_info(employees)").fetchall()}
+            if "location_name" not in emp_cols:
+                conn.execute("ALTER TABLE employees ADD COLUMN location_name TEXT NOT NULL DEFAULT 'Chemnitz'")
 
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -182,6 +245,19 @@ class DatabaseRepository:
                     conn.execute(
                         "INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)",
                         (area_name, idx, now),
+                    )
+
+            if conn.execute("SELECT COUNT(*) AS cnt FROM locations").fetchone()["cnt"] == 0:
+                default_locs = [
+                    ("Chemnitz", "Sachsen", 1),
+                    ("Dresden", "Sachsen", 2),
+                    ("Weimar", "Thüringen", 3),
+                    ("Regensburg", "Bayern", 4),
+                ]
+                for lname, bl, s_ord in default_locs:
+                    conn.execute(
+                        "INSERT INTO locations (name, bundesland, sort_order, created_at) VALUES (?, ?, ?, ?)",
+                        (lname, bl, s_ord, now),
                     )
 
             if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
@@ -224,7 +300,6 @@ class DatabaseRepository:
             ),
         )
 
-    # ---------------- BACKUP ----------------
     def log_external_action(
         self,
         actor_username: str,
@@ -234,17 +309,7 @@ class DatabaseRepository:
         diff_summary: str,
     ) -> None:
         with self._connect() as conn:
-            self._write_audit(
-                conn,
-                actor_username,
-                action,
-                entity_type,
-                None,
-                target_label,
-                diff_summary,
-            )
-
-
+            self._write_audit(conn, actor_username, action, entity_type, None, target_label, diff_summary)
 
     def backup_database(self, actor_username: str, dest_path: str) -> Tuple[bool, str]:
         try:
@@ -267,7 +332,7 @@ class DatabaseRepository:
         except Exception as exc:
             return False, f"Fehler beim Sichern der Datenbank: {exc}"
 
-    # ---------------- EINSTELLUNGEN & BEREICHE / ARTEN ----------------
+    # ---------------- EINSTELLUNGEN, BEREICHE & STANDORTE ----------------
 
     def get_app_title(self) -> str:
         with self._connect() as conn:
@@ -301,9 +366,7 @@ class DatabaseRepository:
 
     def list_departments(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM departments ORDER BY sort_order ASC, name COLLATE NOCASE ASC"
-            ).fetchall()
+            rows = conn.execute("SELECT * FROM departments ORDER BY sort_order ASC, name COLLATE NOCASE ASC").fetchall()
             return [dict(r) for r in rows]
 
     def get_department_names(self) -> List[str]:
@@ -311,21 +374,16 @@ class DatabaseRepository:
         return names if names else list(DEFAULT_AREAS)
 
     def _ensure_department_exists(self, conn: sqlite3.Connection, name: str) -> str:
-        clean = name.strip()
+        clean = (name or "").strip()
         if not clean:
             row = conn.execute("SELECT name FROM departments ORDER BY sort_order ASC, id ASC LIMIT 1").fetchone()
             return row["name"] if row else DEFAULT_AREAS[0]
-        existing = conn.execute(
-            "SELECT name FROM departments WHERE LOWER(name) = LOWER(?)", (clean,)
-        ).fetchone()
+        existing = conn.execute("SELECT name FROM departments WHERE LOWER(name) = LOWER(?)", (clean,)).fetchone()
         if existing:
             return existing["name"]
         max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM departments").fetchone()["m"]
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        conn.execute(
-            "INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)",
-            (clean, max_ord + 1, now),
-        )
+        conn.execute("INSERT INTO departments (name, sort_order, created_at) VALUES (?, ?, ?)", (clean, max_ord + 1, now))
         return clean
 
     def create_department(self, actor_username: str, name: str) -> Tuple[bool, str]:
@@ -367,23 +425,12 @@ class DatabaseRepository:
             old_name = old["name"]
             if old_name == new_name:
                 return True, "Keine Änderung vorgenommen."
-            dup = conn.execute(
-                "SELECT id FROM departments WHERE LOWER(name) = LOWER(?) AND id != ?",
-                (new_name, dept_id),
-            ).fetchone()
+            dup = conn.execute("SELECT id FROM departments WHERE LOWER(name) = LOWER(?) AND id != ?", (new_name, dept_id)).fetchone()
             if dup:
                 return False, f"Ein anderer Bereich heißt bereits '{new_name}'."
-
             conn.execute("UPDATE departments SET name = ? WHERE id = ?", (new_name, dept_id))
-            emp_cnt = conn.execute(
-                "UPDATE employees SET default_bereich = ? WHERE default_bereich = ?",
-                (new_name, old_name),
-            ).rowcount
-            entry_cnt = conn.execute(
-                "UPDATE time_entries SET bereich = ? WHERE bereich = ?",
-                (new_name, old_name),
-            ).rowcount
-
+            emp_cnt = conn.execute("UPDATE employees SET default_bereich = ? WHERE default_bereich = ?", (new_name, old_name)).rowcount
+            entry_cnt = conn.execute("UPDATE time_entries SET bereich = ? WHERE bereich = ?", (new_name, old_name)).rowcount
             self._write_audit(
                 conn,
                 actor_username,
@@ -406,29 +453,124 @@ class DatabaseRepository:
             if not old:
                 return False, "Bereich nicht gefunden."
             name = old["name"]
-            emp_cnt = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM employees WHERE default_bereich = ?", (name,)
-            ).fetchone()["cnt"]
-            entry_cnt = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM time_entries WHERE bereich = ?", (name,)
-            ).fetchone()["cnt"]
+            emp_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM employees WHERE default_bereich = ?", (name,)).fetchone()["cnt"]
+            entry_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM time_entries WHERE bereich = ?", (name,)).fetchone()["cnt"]
             if emp_cnt > 0 or entry_cnt > 0:
-                return (
-                    False,
-                    f"'{name}' wird noch verwendet ({emp_cnt} Mitarbeiter, {entry_cnt} Buchungen). "
-                    "Bitte zuerst umbenennen oder Mitarbeiter einem anderen Bereich zuordnen.",
-                )
+                return False, f"'{name}' wird noch verwendet ({emp_cnt} Mitarbeiter, {entry_cnt} Buchungen)."
             conn.execute("DELETE FROM departments WHERE id = ?", (dept_id,))
+            self._write_audit(conn, actor_username, "DEPT_DELETE", "department", dept_id, name, f"Ungenutzten Bereich gelöscht: '{name}'")
+        return True, f"Bereich '{name}' wurde gelöscht."
+
+    def list_locations(self) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM locations ORDER BY sort_order ASC, name COLLATE NOCASE ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_location_names(self) -> List[str]:
+        locs = [loc["name"] for loc in self.list_locations()]
+        return locs if locs else ["Chemnitz"]
+
+    def get_state_for_location(self, loc_name: str) -> str:
+        clean = (loc_name or "").strip()
+        with self._connect() as conn:
+            if clean:
+                row = conn.execute("SELECT bundesland FROM locations WHERE LOWER(name) = LOWER(?)", (clean,)).fetchone()
+                if row and row["bundesland"]:
+                    return row["bundesland"]
+            first = conn.execute("SELECT bundesland FROM locations ORDER BY sort_order ASC, id ASC LIMIT 1").fetchone()
+            return first["bundesland"] if first and first["bundesland"] else "Sachsen"
+
+    def _ensure_location_exists(self, conn: sqlite3.Connection, name: str, bundesland: str = "Sachsen") -> str:
+        clean = (name or "").strip()
+        if not clean:
+            row = conn.execute("SELECT name FROM locations ORDER BY sort_order ASC, id ASC LIMIT 1").fetchone()
+            return row["name"] if row else "Chemnitz"
+        existing = conn.execute("SELECT name FROM locations WHERE LOWER(name) = LOWER(?)", (clean,)).fetchone()
+        if existing:
+            return existing["name"]
+        max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM locations").fetchone()["m"]
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT INTO locations (name, bundesland, sort_order, created_at) VALUES (?, ?, ?, ?)",
+            (clean, bundesland or "Sachsen", max_ord + 1, now),
+        )
+        return clean
+
+    def create_location(self, actor_username: str, name: str, bundesland: str) -> Tuple[bool, str]:
+        name = name.strip()
+        bundesland = bundesland.strip() or "Sachsen"
+        if not name:
+            return False, "Der Standortname darf nicht leer sein."
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self._connect() as conn:
+                dup = conn.execute("SELECT id FROM locations WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
+                if dup:
+                    return False, f"Der Standort '{name}' existiert bereits."
+                max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM locations").fetchone()["m"]
+                cur = conn.execute(
+                    "INSERT INTO locations (name, bundesland, sort_order, created_at) VALUES (?, ?, ?, ?)",
+                    (name, bundesland, max_ord + 1, now),
+                )
+                self._write_audit(
+                    conn,
+                    actor_username,
+                    "LOC_CREATE",
+                    "location",
+                    cur.lastrowid,
+                    name,
+                    f"Neuer Standort angelegt: '{name}' (Bundesland: {bundesland})",
+                )
+            return True, f"Standort '{name}' ({bundesland}) wurde angelegt."
+        except sqlite3.IntegrityError:
+            return False, f"Der Standort '{name}' existiert bereits."
+
+    def update_location(self, actor_username: str, loc_id: int, new_name: str, new_bundesland: str) -> Tuple[bool, str]:
+        new_name = new_name.strip()
+        new_bundesland = new_bundesland.strip() or "Sachsen"
+        if not new_name:
+            return False, "Der Standortname darf nicht leer sein."
+        with self._connect() as conn:
+            old = conn.execute("SELECT * FROM locations WHERE id = ?", (loc_id,)).fetchone()
+            if not old:
+                return False, "Standort nicht gefunden."
+            old_name = old["name"]
+            old_bl = old["bundesland"]
+            if old_name == new_name and old_bl == new_bundesland:
+                return True, "Keine Änderung vorgenommen."
+            dup = conn.execute("SELECT id FROM locations WHERE LOWER(name) = LOWER(?) AND id != ?", (new_name, loc_id)).fetchone()
+            if dup:
+                return False, f"Ein anderer Standort heißt bereits '{new_name}'."
+            conn.execute("UPDATE locations SET name = ?, bundesland = ? WHERE id = ?", (new_name, new_bundesland, loc_id))
+            emp_cnt = 0
+            if old_name != new_name:
+                emp_cnt = conn.execute("UPDATE employees SET location_name = ? WHERE location_name = ?", (new_name, old_name)).rowcount
             self._write_audit(
                 conn,
                 actor_username,
-                "DEPT_DELETE",
-                "department",
-                dept_id,
-                name,
-                f"Ungenutzten Bereich gelöscht: '{name}'",
+                "LOC_RENAME",
+                "location",
+                loc_id,
+                f"{old_name} -> {new_name}",
+                f"Standort aktualisiert: '{old_name} ({old_bl})' -> '{new_name} ({new_bundesland})' ({emp_cnt} MA aktualisiert)",
             )
-        return True, f"Bereich '{name}' wurde gelöscht."
+        return True, f"Standort '{new_name}' gespeichert."
+
+    def delete_location(self, actor_username: str, loc_id: int) -> Tuple[bool, str]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) AS cnt FROM locations").fetchone()["cnt"]
+            if total <= 1:
+                return False, "Mindestens ein Standort muss erhalten bleiben."
+            old = conn.execute("SELECT * FROM locations WHERE id = ?", (loc_id,)).fetchone()
+            if not old:
+                return False, "Standort nicht gefunden."
+            name = old["name"]
+            emp_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM employees WHERE location_name = ?", (name,)).fetchone()["cnt"]
+            if emp_cnt > 0:
+                return False, f"Standort '{name}' wird noch von {emp_cnt} Mitarbeiter(n) verwendet."
+            conn.execute("DELETE FROM locations WHERE id = ?", (loc_id,))
+            self._write_audit(conn, actor_username, "LOC_DELETE", "location", loc_id, name, f"Standort gelöscht: '{name}'")
+        return True, f"Standort '{name}' wurde gelöscht."
 
     # ---------------- BENUTZERVERWALTUNG ----------------
 
@@ -444,21 +586,16 @@ class DatabaseRepository:
 
     def list_users(self) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, username, display_name, role, is_active, created_at FROM users ORDER BY username"
-            ).fetchall()
+            rows = conn.execute("SELECT id, username, display_name, role, is_active, created_at FROM users ORDER BY username").fetchall()
             return [dict(r) for r in rows]
 
-    def create_user(
-        self, actor_username: str, username: str, display_name: str, role: str, password: str
-    ) -> Tuple[bool, str]:
+    def create_user(self, actor_username: str, username: str, display_name: str, role: str, password: str) -> Tuple[bool, str]:
         username = username.strip()
         display_name = display_name.strip() or username
         if not username or not password:
             return False, "Benutzername und Passwort dürfen nicht leer sein."
         if role not in ("operator", "admin"):
             return False, "Ungültige Rolle."
-
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         role_de = "Administrator" if role == "admin" else "Bediener"
         try:
@@ -467,44 +604,20 @@ class DatabaseRepository:
                     "INSERT INTO users (username, display_name, role, password_hash, is_active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
                     (username, display_name, role, hash_password(password), now),
                 )
-                uid = cur.lastrowid
-                self._write_audit(
-                    conn,
-                    actor_username,
-                    "USER_CREATE",
-                    "user",
-                    uid,
-                    f"{username} ({display_name})",
-                    f"Neuer Benutzer angelegt (Rolle: {role_de})",
-                    None,
-                    {"username": username, "display_name": display_name, "role": role},
-                )
+                self._write_audit(conn, actor_username, "USER_CREATE", "user", cur.lastrowid, f"{username} ({display_name})", f"Neuer Benutzer angelegt (Rolle: {role_de})")
             return True, f"Benutzer '{username}' wurde angelegt."
         except sqlite3.IntegrityError:
             return False, f"Benutzername '{username}' existiert bereits."
 
-    def reset_user_password(
-        self, actor_username: str, user_id: int, new_password: str
-    ) -> Tuple[bool, str]:
+    def reset_user_password(self, actor_username: str, user_id: int, new_password: str) -> Tuple[bool, str]:
         if not new_password:
             return False, "Neues Passwort darf nicht leer sein."
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             if not row:
                 return False, "Benutzer nicht gefunden."
-            conn.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
-                (hash_password(new_password), user_id),
-            )
-            self._write_audit(
-                conn,
-                actor_username,
-                "USER_PW_RESET",
-                "user",
-                user_id,
-                f"{row['username']} ({row['display_name']})",
-                "Passwort wurde neu gesetzt",
-            )
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_password), user_id))
+            self._write_audit(conn, actor_username, "USER_PW_RESET", "user", user_id, f"{row['username']} ({row['display_name']})", "Passwort wurde neu gesetzt")
         return True, f"Passwort für '{row['username']}' aktualisiert."
 
     def delete_user(self, actor_username: str, user_id: int) -> Tuple[bool, str]:
@@ -513,25 +626,12 @@ class DatabaseRepository:
             if not row:
                 return False, "Benutzer nicht gefunden."
             if row["role"] == "admin":
-                admin_cnt = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1"
-                ).fetchone()["cnt"]
+                admin_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1").fetchone()["cnt"]
                 if admin_cnt <= 1:
                     return False, "Der letzte aktive Administrator kann nicht gelöscht werden."
-
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             role_de = "Administrator" if row["role"] == "admin" else "Bediener"
-            self._write_audit(
-                conn,
-                actor_username,
-                "USER_DELETE",
-                "user",
-                user_id,
-                f"{row['username']} ({row['display_name']})",
-                f"Benutzer gelöscht (Rolle war: {role_de})",
-                {"username": row["username"], "role": row["role"]},
-                None,
-            )
+            self._write_audit(conn, actor_username, "USER_DELETE", "user", user_id, f"{row['username']} ({row['display_name']})", f"Benutzer gelöscht (Rolle war: {role_de})")
         return True, f"Benutzer '{row['username']}' wurde endgültig gelöscht."
 
     # ---------------- STAMMDATEN & CSV-IMPORT ----------------
@@ -539,18 +639,25 @@ class DatabaseRepository:
     def list_employees(self, include_inactive: bool = False) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             if include_inactive:
-                rows = conn.execute(
-                    "SELECT * FROM employees ORDER BY nachname COLLATE NOCASE, vorname COLLATE NOCASE"
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM employees ORDER BY nachname COLLATE NOCASE, vorname COLLATE NOCASE").fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM employees WHERE is_active = 1 ORDER BY nachname COLLATE NOCASE, vorname COLLATE NOCASE"
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM employees WHERE is_active = 1 ORDER BY nachname COLLATE NOCASE, vorname COLLATE NOCASE").fetchall()
             return [dict(r) for r in rows]
 
     def get_employee_by_id(self, emp_id: int) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM employees WHERE id = ?", (emp_id,)).fetchone()
+            return dict(row) if row else None
+
+    def find_employee_by_pos_nr(self, pos_nr: str) -> Optional[Dict[str, Any]]:
+        clean = (pos_nr or "").strip().lower()
+        if not clean:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM employees WHERE is_active = 1 AND LOWER(TRIM(pos_nr)) = ? LIMIT 1",
+                (clean,),
+            ).fetchone()
             return dict(row) if row else None
 
     def create_employee(
@@ -562,35 +669,35 @@ class DatabaseRepository:
         wochenstunden: float = 40.0,
         abwesenheitsstunden: float = 8.0,
         default_bereich: str = "",
+        location_name: str = "Chemnitz",
     ) -> Tuple[bool, str]:
         nachname = nachname.strip()
         vorname = vorname.strip()
         pos_nr = pos_nr.strip()
         if not nachname and not vorname:
             return False, "Nachname oder Vorname muss angegeben werden."
-
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._connect() as conn:
             bereich = self._ensure_department_exists(conn, default_bereich)
+            loc = self._ensure_location_exists(conn, location_name)
             cur = conn.execute(
                 """
                 INSERT INTO employees (
                     pos_nr, nachname, vorname, wochenstunden,
-                    abwesenheitsstunden, default_bereich, is_active, created_at
+                    abwesenheitsstunden, default_bereich, location_name, is_active, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
-                (pos_nr, nachname, vorname, float(wochenstunden), float(abwesenheitsstunden), bereich, now),
+                (pos_nr, nachname, vorname, float(wochenstunden), float(abwesenheitsstunden), bereich, loc, now),
             )
-            emp_id = cur.lastrowid
             self._write_audit(
                 conn,
                 actor_username,
                 "EMP_CREATE",
                 "employee",
-                emp_id,
+                cur.lastrowid,
                 f"{pos_nr} - {nachname}, {vorname}",
-                f"Mitarbeiter angelegt (Bereich: {bereich}, WStd: {wochenstunden}, AStd: {abwesenheitsstunden})",
+                f"Mitarbeiter angelegt (Bereich: {bereich}, Standort: {loc}, WStd: {wochenstunden}, AStd: {abwesenheitsstunden})",
             )
         return True, f"Mitarbeiter '{nachname}, {vorname}' angelegt."
 
@@ -604,14 +711,15 @@ class DatabaseRepository:
         wochenstunden: float,
         abwesenheitsstunden: float,
         default_bereich: str,
+        location_name: str = "Chemnitz",
         is_active: int = 1,
     ) -> Tuple[bool, str]:
         with self._connect() as conn:
             old = conn.execute("SELECT * FROM employees WHERE id = ?", (emp_id,)).fetchone()
             if not old:
                 return False, "Mitarbeiter nicht gefunden."
-
             bereich = self._ensure_department_exists(conn, default_bereich)
+            loc = self._ensure_location_exists(conn, location_name)
             old_d = dict(old)
             new_d = {
                 "pos_nr": pos_nr.strip(),
@@ -620,9 +728,9 @@ class DatabaseRepository:
                 "wochenstunden": float(wochenstunden),
                 "abwesenheitsstunden": float(abwesenheitsstunden),
                 "default_bereich": bereich,
+                "location_name": loc,
                 "is_active": int(is_active),
             }
-
             diffs = []
             for key, label in [
                 ("pos_nr", "PNr"),
@@ -631,19 +739,18 @@ class DatabaseRepository:
                 ("wochenstunden", "Wochenstd."),
                 ("abwesenheitsstunden", "Abw.-Std."),
                 ("default_bereich", "Bereich"),
+                ("location_name", "Standort"),
                 ("is_active", "Aktiv"),
             ]:
-                if old_d[key] != new_d[key]:
-                    diffs.append(f"{label}: {old_d[key]} -> {new_d[key]}")
-
+                if old_d.get(key) != new_d[key]:
+                    diffs.append(f"{label}: {old_d.get(key)} -> {new_d[key]}")
             if not diffs:
                 return True, "Keine Änderungen vorgenommen."
-
             conn.execute(
                 """
                 UPDATE employees
                 SET pos_nr = ?, nachname = ?, vorname = ?, wochenstunden = ?,
-                    abwesenheitsstunden = ?, default_bereich = ?, is_active = ?
+                    abwesenheitsstunden = ?, default_bereich = ?, location_name = ?, is_active = ?
                 WHERE id = ?
                 """,
                 (
@@ -653,6 +760,7 @@ class DatabaseRepository:
                     new_d["wochenstunden"],
                     new_d["abwesenheitsstunden"],
                     new_d["default_bereich"],
+                    new_d["location_name"],
                     new_d["is_active"],
                     emp_id,
                 ),
@@ -670,22 +778,17 @@ class DatabaseRepository:
             )
         return True, "Stammdaten gespeichert und protokolliert."
 
-    def delete_employees_permanently(
-        self, actor_username: str, emp_ids: List[int]
-    ) -> Tuple[int, str]:
+    def delete_employees_permanently(self, actor_username: str, emp_ids: List[int]) -> Tuple[int, str]:
         if not emp_ids:
             return 0, "Keine Mitarbeiter ausgewählt."
         deleted = 0
-        affected_pairs = set()
         with self._connect() as conn:
             for eid in emp_ids:
                 old = conn.execute("SELECT * FROM employees WHERE id = ?", (eid,)).fetchone()
                 if not old:
                     continue
                 old_d = dict(old)
-                entry_cnt = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM time_entries WHERE employee_id = ?", (eid,)
-                ).fetchone()["cnt"]
+                entry_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM time_entries WHERE employee_id = ?", (eid,)).fetchone()["cnt"]
                 conn.execute("DELETE FROM employees WHERE id = ?", (eid,))
                 self._write_audit(
                     conn,
@@ -701,9 +804,7 @@ class DatabaseRepository:
                 deleted += 1
         return deleted, f"{deleted} Mitarbeiter endgültig gelöscht."
 
-    def import_employees_csv(
-        self, actor_username: str, csv_path: str
-    ) -> Tuple[int, int, str]:
+    def import_employees_csv(self, actor_username: str, csv_path: str) -> Tuple[int, int, str]:
         with open(csv_path, "rb") as f:
             raw_bytes = f.read()
         text = None
@@ -715,14 +816,11 @@ class DatabaseRepository:
                 continue
         if text is None:
             return 0, 0, "Datei-Kodierung konnte nicht gelesen werden."
-
         lines = [ln for ln in text.splitlines() if ln.strip()]
         if not lines:
             return 0, 0, "Die CSV-Datei ist leer."
-
         delimiter = ";" if ";" in lines[0] else ","
         reader = csv.reader(lines, delimiter=delimiter)
-
         created = 0
         skipped = 0
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -737,9 +835,7 @@ class DatabaseRepository:
                 return default
 
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT LOWER(TRIM(pos_nr)) AS p, LOWER(TRIM(nachname)) AS nn, LOWER(TRIM(vorname)) AS vn FROM employees"
-            ).fetchall()
+            existing = conn.execute("SELECT LOWER(TRIM(pos_nr)) AS p, LOWER(TRIM(nachname)) AS nn, LOWER(TRIM(vorname)) AS vn FROM employees").fetchall()
             existing_names = {(r["nn"], r["vn"]) for r in existing if r["nn"] and r["vn"]}
             existing_pos = {r["p"] for r in existing if r["p"]}
 
@@ -749,88 +845,165 @@ class DatabaseRepository:
                 pos_raw = row[0].strip()
                 nachname = row[1].strip() if len(row) > 1 else ""
                 vorname = row[2].strip() if len(row) > 2 else ""
-
                 if row_idx == 0 and pos_raw.lower() in ("pos", "pnr", "personalnummer") and nachname.lower() == "nachname":
                     continue
                 if not nachname and not vorname:
                     continue
-
                 key_name = (nachname.lower(), vorname.lower())
-                if (nachname and vorname and key_name in existing_names) or (
-                    not nachname and pos_raw.lower() in existing_pos
-                ):
+                if (nachname and vorname and key_name in existing_names) or (not nachname and pos_raw.lower() in existing_pos):
                     skipped += 1
                     continue
-
                 w_std = parse_num(row[3], 40.0) if len(row) > 3 else 40.0
                 a_std = parse_num(row[4], 8.0) if len(row) > 4 else 8.0
                 raw_bereich = row[5].strip() if len(row) > 5 else ""
+                raw_loc = row[6].strip() if len(row) > 6 else "Chemnitz"
                 bereich = self._ensure_department_exists(conn, raw_bereich)
+                loc = self._ensure_location_exists(conn, raw_loc)
 
                 conn.execute(
                     """
                     INSERT INTO employees (
                         pos_nr, nachname, vorname, wochenstunden,
-                        abwesenheitsstunden, default_bereich, is_active, created_at
+                        abwesenheitsstunden, default_bereich, location_name, is_active, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
-                    (pos_raw, nachname, vorname, w_std, a_std, bereich, now),
+                    (pos_raw, nachname, vorname, w_std, a_std, bereich, loc, now),
                 )
                 existing_names.add(key_name)
                 if pos_raw:
                     existing_pos.add(pos_raw.lower())
                 created += 1
 
-            self._write_audit(
-                conn,
-                actor_username,
-                "CSV_IMPORT",
-                "employee",
-                None,
-                os.path.basename(csv_path),
-                f"CSV-Import: {created} neu angelegt, {skipped} übersprungen",
-            )
+            self._write_audit(conn, actor_username, "CSV_IMPORT", "employee", None, os.path.basename(csv_path), f"CSV-Import: {created} neu angelegt, {skipped} übersprungen")
 
         return created, skipped, f"Import abgeschlossen: {created} neu angelegt, {skipped} übersprungen."
 
-    # ---------------- ZEITERFASSUNG ----------------
-    def _recalc_standby_for_emp_date(self, conn: sqlite3.Connection, employee_id: int, work_date: str) -> None:
-        """
-        Berechnet Bereitschaftsminuten an einem Tag neu:
-        24:00 Std. (1440 Min) Basis abzueglich aller gebuchten SHIFT-Minuten an diesem Tag.
-        """
-        standby_rows = conn.execute(
-            """
-            SELECT id FROM time_entries
-            WHERE employee_id = ? AND work_date = ? AND entry_type = 'ABSENCE' AND absence_type = 'Bereitschaft'
-            """,
+    # ---------------- ZEITERFASSUNG, BEREITSCHAFT & FEIERTAGE ----------------
+
+    def _shift_minutes_on_date(self, conn: sqlite3.Connection, employee_id: int, work_date: str) -> int:
+        # Beruecksichtigt sowohl Schichten am Tag selbst als auch Anteile von Nachtschichten vom Vortag ueber 00:00
+        same_day = conn.execute(
+            "SELECT kommen, gehen, pause_min, net_minutes FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
             (employee_id, work_date),
         ).fetchall()
-        if not standby_rows:
+        total = 0
+        for r in same_day:
+            segs = split_shift_minutes_across_midnight(work_date, r["kommen"] or "", r["gehen"] or "", int(r["pause_min"] or 0))
+            if segs:
+                for d_str, m_len in segs:
+                    if d_str == work_date:
+                        total += m_len
+            else:
+                total += int(r["net_minutes"] or 0)
+
+        prev_date = (datetime.strptime(work_date, "%Y-%m-%d").date() - timedelta(days=1)).strftime("%Y-%m-%d")
+        prev_day = conn.execute(
+            "SELECT kommen, gehen, pause_min FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
+            (employee_id, prev_date),
+        ).fetchall()
+        for r in prev_day:
+            segs = split_shift_minutes_across_midnight(prev_date, r["kommen"] or "", r["gehen"] or "", int(r["pause_min"] or 0))
+            for d_str, m_len in segs:
+                if d_str == work_date:
+                    total += m_len
+        return total
+
+    def _recalc_day_special_entries(self, conn: sqlite3.Connection, employee_id: int, work_date: str) -> None:
+        emp = conn.execute("SELECT abwesenheitsstunden, location_name FROM employees WHERE id = ?", (employee_id,)).fetchone()
+        if not emp:
             return
-        shift_mins = conn.execute(
-            """
-            SELECT COALESCE(SUM(net_minutes), 0) AS m FROM time_entries
-            WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'
-            """,
-            (employee_id, work_date),
-        ).fetchone()["m"]
-        rem_mins = max(0, 1440 - int(shift_mins or 0))
+        worked_mins = self._shift_minutes_on_date(conn, employee_id, work_date)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        standby_rows = conn.execute(
+            "SELECT id FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'ABSENCE' AND absence_type = 'Bereitschaft'",
+            (employee_id, work_date),
+        ).fetchall()
         for sr in standby_rows:
-            conn.execute(
-                "UPDATE time_entries SET net_minutes = ?, updated_at = ? WHERE id = ?",
-                (rem_mins, now, sr["id"]),
-            )
+            rem_b = max(0, 1440 - worked_mins)
+            conn.execute("UPDATE time_entries SET net_minutes = ?, updated_at = ? WHERE id = ?", (rem_b, now, sr["id"]))
 
+        # Feiertagseintraege (falls als Abwesenheit 'Feiertag' erfasst): Abwesenheitsstunden minus gearbeitete Zeit am Feiertag
+        hol_rows = conn.execute(
+            "SELECT id FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'ABSENCE' AND absence_type = 'Feiertag'",
+            (employee_id, work_date),
+        ).fetchall()
+        if hol_rows:
+            base_ft = int(round(float(emp["abwesenheitsstunden"] or 8.0) * 60))
+            rem_ft = max(0, base_ft - worked_mins)
+            for hr in hol_rows:
+                conn.execute("UPDATE time_entries SET net_minutes = ?, updated_at = ? WHERE id = ?", (rem_ft, now, hr["id"]))
 
+    def check_shift_overlap(self, employee_id: int, work_date: str, kommen: str, gehen: str) -> Optional[str]:
+        s_new = _parse_hhmm(kommen)
+        e_new = _parse_hhmm(gehen)
+        if s_new is None or e_new is None:
+            return None
+        if e_new < s_new:
+            e_new += 24 * 60
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT kommen, gehen, bereich FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
+                (employee_id, work_date),
+            ).fetchall()
+        for r in rows:
+            s_old = _parse_hhmm(r["kommen"] or "")
+            e_old = _parse_hhmm(r["gehen"] or "")
+            if s_old is None or e_old is None:
+                continue
+            if e_old < s_old:
+                e_old += 24 * 60
+            if max(s_new, s_old) < min(e_new, e_old):
+                return f"Überschneidung mit bestehendem Dienst ({r['bereich']} {r['kommen']}-{r['gehen']})."
+        return None
+
+    def scan_clock_toggle(self, pos_nr: str, work_date: Optional[str] = None) -> Tuple[bool, str]:
+        emp = self.find_employee_by_pos_nr(pos_nr)
+        if not emp:
+            return False, f"Kein aktiver Mitarbeiter mit Personal-Nr. '{pos_nr.strip()}' gefunden."
+        eid = emp["id"]
+        d_str = work_date or datetime.now().strftime("%Y-%m-%d")
+        now_hm = datetime.now().strftime("%H:%M")
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        with self._connect() as conn:
+            open_row = conn.execute(
+                """
+                SELECT * FROM time_entries
+                WHERE employee_id = ? AND entry_type = 'SHIFT' AND (gehen IS NULL OR TRIM(gehen) = '')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (eid,),
+            ).fetchone()
+            if open_row:
+                net_min = calc_net_minutes(open_row["kommen"], now_hm, int(open_row["pause_min"] or 0))
+                conn.execute(
+                    "UPDATE time_entries SET gehen = ?, net_minutes = ?, updated_at = ? WHERE id = ?",
+                    (now_hm, net_min, now_ts, open_row["id"]),
+                )
+                self._recalc_day_special_entries(conn, eid, open_row["work_date"])
+                return True, f"GEHEN gestempelt ({now_hm}): {emp['nachname']}, {emp['vorname']} ({open_row['bereich']})"
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO time_entries (
+                        employee_id, work_date, bereich, entry_type,
+                        kommen, gehen, pause_min, absence_type, net_minutes,
+                        note, is_modified, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'SHIFT', ?, '', 0, '', 0, 'QR-Scan', 0, ?, ?)
+                    """,
+                    (eid, d_str, emp["default_bereich"], now_hm, now_ts, now_ts),
+                )
+                self._recalc_day_special_entries(conn, eid, d_str)
+                return True, f"KOMMEN gestempelt ({now_hm}): {emp['nachname']}, {emp['vorname']} ({emp['default_bereich']})"
 
     def get_entries_for_date(self, work_date: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT t.*, e.pos_nr, e.nachname, e.vorname, e.abwesenheitsstunden
+                SELECT t.*, e.pos_nr, e.nachname, e.vorname, e.abwesenheitsstunden, e.location_name
                 FROM time_entries t
                 JOIN employees e ON e.id = t.employee_id
                 WHERE t.work_date = ?
@@ -844,11 +1017,7 @@ class DatabaseRepository:
         prefix = f"{year:04d}-{month:02d}-"
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT * FROM time_entries
-                WHERE employee_id = ? AND work_date LIKE ?
-                ORDER BY work_date ASC, id ASC
-                """,
+                "SELECT * FROM time_entries WHERE employee_id = ? AND work_date LIKE ? ORDER BY work_date ASC, id ASC",
                 (employee_id, prefix + "%"),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -869,6 +1038,9 @@ class DatabaseRepository:
         net_min = calc_net_minutes(kommen, gehen, pause_min)
         note_clean = (note or "").strip()
         inserted = 0
+        d_cur = datetime.strptime(work_date, "%Y-%m-%d").date()
+        d_next = (d_cur + timedelta(days=1)).strftime("%Y-%m-%d")
+
         with self._connect() as conn:
             bereich_clean = self._ensure_department_exists(conn, bereich)
             for eid in employee_ids:
@@ -881,14 +1053,12 @@ class DatabaseRepository:
                     )
                     VALUES (?, ?, ?, 'SHIFT', ?, ?, ?, '', ?, ?, 0, ?, ?)
                     """,
-                    (
-                        eid, work_date, bereich_clean, kommen.strip(), gehen.strip(),
-                        int(pause_min or 0), net_min, note_clean, now, now,
-                    ),
+                    (eid, work_date, bereich_clean, kommen.strip(), gehen.strip(), int(pause_min or 0), net_min, note_clean, now, now),
                 )
                 inserted += 1
             for eid in employee_ids:
-                self._recalc_standby_for_emp_date(conn, eid, work_date)
+                self._recalc_day_special_entries(conn, eid, work_date)
+                self._recalc_day_special_entries(conn, eid, d_next)
         return inserted
 
     def add_absence_range_bulk(
@@ -900,18 +1070,12 @@ class DatabaseRepository:
         skip_weekends: bool = False,
         note: str = "",
     ) -> Tuple[int, int]:
-        """
-        Traegt Abwesenheiten fuer einen einzelnen Tag oder Zeitraum (Von-Bis) ein.
-        Bereits vorhandene Abwesenheiten an einem Tag (z. B. telefonische Erstmeldung)
-        werden sauber aktualisiert statt doppelt angelegt.
-        """
         if not employee_ids:
             return 0, 0
         d_start = datetime.strptime(date_from, "%Y-%m-%d").date()
         d_end = datetime.strptime(date_to, "%Y-%m-%d").date()
         if d_end < d_start:
             d_start, d_end = d_end, d_start
-
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         note_clean = (note or "").strip()
         inserted = 0
@@ -919,45 +1083,30 @@ class DatabaseRepository:
 
         with self._connect() as conn:
             for eid in employee_ids:
-                emp = conn.execute(
-                    "SELECT default_bereich, abwesenheitsstunden FROM employees WHERE id = ?", (eid,)
-                ).fetchone()
+                emp = conn.execute("SELECT default_bereich, abwesenheitsstunden FROM employees WHERE id = ?", (eid,)).fetchone()
                 if not emp:
                     continue
                 base_min = 1440 if absence_type == "Bereitschaft" else int(round(float(emp["abwesenheitsstunden"]) * 60))
-
                 cur_d = d_start
                 while cur_d <= d_end:
                     if skip_weekends and cur_d.weekday() >= 5:
                         cur_d += timedelta(days=1)
                         continue
                     d_str = cur_d.strftime("%Y-%m-%d")
-                    if absence_type == "Bereitschaft":
-                        sh_m = conn.execute(
-                            "SELECT COALESCE(SUM(net_minutes), 0) AS m FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
-                            (eid, d_str),
-                        ).fetchone()["m"]
-                        net_min = max(0, base_min - int(sh_m or 0))
+                    worked_m = self._shift_minutes_on_date(conn, eid, d_str)
+                    if absence_type in ("Bereitschaft", "Feiertag"):
+                        net_min = max(0, base_min - worked_m)
                     else:
                         net_min = base_min
 
                     existing = conn.execute(
-                        """
-                        SELECT id, note FROM time_entries
-                        WHERE employee_id = ? AND work_date = ? AND entry_type = 'ABSENCE'
-                        LIMIT 1
-                        """,
+                        "SELECT id, note FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'ABSENCE' LIMIT 1",
                         (eid, d_str),
                     ).fetchone()
-
                     if existing:
                         new_note = note_clean if note_clean else (existing["note"] or "")
                         conn.execute(
-                            """
-                            UPDATE time_entries
-                            SET absence_type = ?, net_minutes = ?, note = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
+                            "UPDATE time_entries SET absence_type = ?, net_minutes = ?, note = ?, updated_at = ? WHERE id = ?",
                             (absence_type, net_min, new_note, now, existing["id"]),
                         )
                         updated += 1
@@ -974,7 +1123,6 @@ class DatabaseRepository:
                             (eid, d_str, emp["default_bereich"], absence_type, net_min, note_clean, now, now),
                         )
                         inserted += 1
-
                     cur_d += timedelta(days=1)
 
         return inserted, updated
@@ -990,29 +1138,26 @@ class DatabaseRepository:
             return 0
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         updated = 0
+        d_cur = datetime.strptime(work_date, "%Y-%m-%d").date()
+        d_next = (d_cur + timedelta(days=1)).strftime("%Y-%m-%d")
+
         with self._connect() as conn:
             for eid in employee_ids:
                 open_rows = conn.execute(
-                    """
-                    SELECT * FROM time_entries
-                    WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT' AND (gehen IS NULL OR TRIM(gehen) = '')
-                    """,
+                    "SELECT * FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT' AND (gehen IS NULL OR TRIM(gehen) = '')",
                     (eid, work_date),
                 ).fetchall()
                 for r in open_rows:
                     p_val = int(pause_min) if pause_min is not None else int(r["pause_min"] or 0)
                     net_min = calc_net_minutes(r["kommen"], gehen, p_val)
                     conn.execute(
-                        """
-                        UPDATE time_entries
-                        SET gehen = ?, pause_min = ?, net_minutes = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
+                        "UPDATE time_entries SET gehen = ?, pause_min = ?, net_minutes = ?, updated_at = ? WHERE id = ?",
                         (gehen.strip(), p_val, net_min, now, r["id"]),
                     )
                     updated += 1
             for eid in employee_ids:
-                self._recalc_standby_for_emp_date(conn, eid, work_date)
+                self._recalc_day_special_entries(conn, eid, work_date)
+                self._recalc_day_special_entries(conn, eid, d_next)
         return updated
 
     def update_time_entry_audited(
@@ -1052,12 +1197,12 @@ class DatabaseRepository:
                 kommen = ""
                 gehen = ""
                 pause_min = 0
+                worked_m = self._shift_minutes_on_date(conn, old_d["employee_id"], old_d["work_date"])
                 if absence_type == "Bereitschaft":
-                    sh_m = conn.execute(
-                        "SELECT COALESCE(SUM(net_minutes), 0) AS m FROM time_entries WHERE employee_id = ? AND work_date = ? AND entry_type = 'SHIFT'",
-                        (old_d["employee_id"], old_d["work_date"]),
-                    ).fetchone()["m"]
-                    net_min = max(0, 1440 - int(sh_m or 0))
+                    net_min = max(0, 1440 - worked_m)
+                elif absence_type == "Feiertag":
+                    base_ft = int(round(float(old_d["abwesenheitsstunden"] or 8.0) * 60))
+                    net_min = max(0, base_ft - worked_m)
                 else:
                     net_min = int(round(float(old_d["abwesenheitsstunden"]) * 60))
             else:
@@ -1109,23 +1254,13 @@ class DatabaseRepository:
                 "note": note_clean,
             }
             target_label = f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']} ({old_d['work_date']})"
-            self._recalc_standby_for_emp_date(conn, old_d["employee_id"], old_d["work_date"])
-            self._write_audit(
-                conn,
-                actor_username,
-                "ENTRY_UPDATE",
-                "time_entry",
-                entry_id,
-                target_label,
-                "; ".join(diffs),
-                old_d,
-                after_d,
-            )
+            d_next = (datetime.strptime(old_d["work_date"], "%Y-%m-%d").date() + timedelta(days=1)).strftime("%Y-%m-%d")
+            self._recalc_day_special_entries(conn, old_d["employee_id"], old_d["work_date"])
+            self._recalc_day_special_entries(conn, old_d["employee_id"], d_next)
+            self._write_audit(conn, actor_username, "ENTRY_UPDATE", "time_entry", entry_id, target_label, "; ".join(diffs), old_d, after_d)
         return True, "Änderung gespeichert, im Audit-Log erfasst und gelb markiert."
 
-    def delete_time_entries_audited(
-        self, actor_username: str, entry_ids: List[int]
-    ) -> Tuple[int, str]:
+    def delete_time_entries_audited(self, actor_username: str, entry_ids: List[int]) -> Tuple[int, str]:
         if not entry_ids:
             return 0, "Keine Datensätze zum Löschen ausgewählt."
         deleted = 0
@@ -1147,29 +1282,17 @@ class DatabaseRepository:
                 if old_d["entry_type"] == "ABSENCE":
                     desc = f"Abwesenheit '{old_d['absence_type']}' ({old_d['bereich']})"
                 else:
-                    desc = (
-                        f"Dienst {old_d['bereich']} ({old_d['kommen'] or '-'} bis "
-                        f"{old_d['gehen'] or '-'}, Pause {old_d['pause_min']} Min)"
-                    )
-
+                    desc = f"Dienst {old_d['bereich']} ({old_d['kommen'] or '-'} bis {old_d['gehen'] or '-'}, Pause {old_d['pause_min']} Min)"
                 conn.execute("DELETE FROM time_entries WHERE id = ?", (eid,))
+                d_cur = datetime.strptime(old_d["work_date"], "%Y-%m-%d").date()
                 affected_pairs.add((old_d["employee_id"], old_d["work_date"]))
+                affected_pairs.add((old_d["employee_id"], (d_cur + timedelta(days=1)).strftime("%Y-%m-%d")))
                 target_label = f"{old_d['pos_nr']} - {old_d['nachname']}, {old_d['vorname']} ({old_d['work_date']})"
-                self._write_audit(
-                    conn,
-                    actor_username,
-                    "ENTRY_DELETE",
-                    "time_entry",
-                    eid,
-                    target_label,
-                    f"Endgültig gelöscht: {desc}",
-                    old_d,
-                    None,
-                )
+                self._write_audit(conn, actor_username, "ENTRY_DELETE", "time_entry", eid, target_label, f"Endgültig gelöscht: {desc}", old_d, None)
                 deleted += 1
         with self._connect() as conn:
             for a_eid, a_date in affected_pairs:
-                self._recalc_standby_for_emp_date(conn, a_eid, a_date)
+                self._recalc_day_special_entries(conn, a_eid, a_date)
         return deleted, f"{deleted} Datensatz/Datensätze endgültig gelöscht und im Audit-Log protokolliert."
 
     # ---------------- MONATSUEBERSICHT ----------------
@@ -1177,15 +1300,10 @@ class DatabaseRepository:
     def get_monthly_matrix(self, year: int, month: int) -> List[Dict[str, Any]]:
         prefix = f"{year:04d}-{month:02d}-"
         employees = self.list_employees(include_inactive=False)
-        workdays = count_workdays_in_month(year, month)
 
         with self._connect() as conn:
             entries = conn.execute(
-                """
-                SELECT * FROM time_entries
-                WHERE work_date LIKE ?
-                ORDER BY work_date ASC, id ASC
-                """,
+                "SELECT * FROM time_entries WHERE work_date LIKE ? ORDER BY work_date ASC, id ASC",
                 (prefix + "%",),
             ).fetchall()
 
@@ -1198,6 +1316,10 @@ class DatabaseRepository:
         for emp in employees:
             eid = emp["id"]
             emp_entries = by_emp.get(eid, [])
+            state = self.get_state_for_location(emp.get("location_name") or "")
+            hol_days = get_holiday_dates_for_month(year, month, state=state)
+            workdays = count_workdays_in_month(year, month, state=state)
+
             non_standby_entries = [
                 e for e in emp_entries
                 if not (e["entry_type"] == "ABSENCE" and e["absence_type"] == "Bereitschaft")
@@ -1232,10 +1354,7 @@ class DatabaseRepository:
 
                 for e in r_entries:
                     day_num = int(e["work_date"].split("-")[2])
-                    cell = days.setdefault(
-                        day_num,
-                        {"minutes": 0, "labels": [], "is_modified": False, "entries": []},
-                    )
+                    cell = days.setdefault(day_num, {"minutes": 0, "labels": [], "is_modified": False, "entries": []})
                     cell["entries"].append(e)
                     if e["is_modified"]:
                         cell["is_modified"] = True
@@ -1269,6 +1388,8 @@ class DatabaseRepository:
                         "pos_nr": emp["pos_nr"],
                         "nachname": emp["nachname"],
                         "vorname": emp["vorname"],
+                        "location_name": emp.get("location_name") or "",
+                        "holiday_days": sorted(hol_days),
                         "bereich": row_label,
                         "is_secondary_row": not is_primary,
                         "is_standby_row": is_standby_row,
@@ -1277,7 +1398,7 @@ class DatabaseRepository:
                         "total_minutes": total_minutes,
                         "total_hours_str": format_minutes_as_hours(total_minutes),
                         "soll_hours": soll_hours if is_primary else None,
-                        "soll_hours_str": f"{soll_hours:.2f}".replace(".", ",") if is_primary else "—",
+                        "soll_hours_str": format_hours_signed(soll_hours).lstrip("+") if is_primary else "—",
                         "diff_hours": diff_hours if is_primary else None,
                         "diff_hours_str": format_hours_signed(diff_hours) if is_primary else "—",
                     }
@@ -1285,29 +1406,14 @@ class DatabaseRepository:
 
         return matrix_rows
 
-    def clear_modified_flags_for_month(
-        self, actor_username: str, year: int, month: int
-    ) -> int:
+    def clear_modified_flags_for_month(self, actor_username: str, year: int, month: int) -> int:
         prefix = f"{year:04d}-{month:02d}-"
         with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE time_entries SET is_modified = 0 WHERE work_date LIKE ? AND is_modified = 1",
-                (prefix + "%",),
-            )
+            cur = conn.execute("UPDATE time_entries SET is_modified = 0 WHERE work_date LIKE ? AND is_modified = 1", (prefix + "%",))
             cnt = cur.rowcount
             if cnt > 0:
-                self._write_audit(
-                    conn,
-                    actor_username,
-                    "FLAGS_CLEARED",
-                    "month",
-                    None,
-                    f"Monat {month:02d}/{year}",
-                    f"{cnt} gelbe Änderungs-Markierungen durch Admin freigegeben/zurückgesetzt",
-                )
+                self._write_audit(conn, actor_username, "FLAGS_CLEARED", "month", None, f"Monat {month:02d}/{year}", f"{cnt} gelbe Änderungs-Markierungen durch Admin freigegeben/zurückgesetzt")
         return cnt
-
-    # ---------------- AUDIT-LOG ----------------
 
     def list_audit_logs(self, limit: int = 300, search: str = "") -> List[Dict[str, Any]]:
         with self._connect() as conn:
@@ -1322,7 +1428,5 @@ class DatabaseRepository:
                     (q, q, q, q, limit),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
-                ).fetchall()
+                rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]

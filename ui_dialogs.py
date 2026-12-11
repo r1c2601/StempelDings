@@ -1,7 +1,9 @@
+import io
 import time
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, Qt
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -9,16 +11,22 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPushButton,
     QSpinBox,
     QVBoxLayout,
 )
 
 from config import ABWESENHEITS_TYPEN, AUTH_SESSION_TIMEOUT_SECONDS
 from database import DatabaseRepository
+from qr_util import export_single_qr_png, generate_qr_label_image
+
+ALL_ABSENCE_TYPES = list(ABWESENHEITS_TYPEN) + ["Feiertag"]
 
 
 class AuthSessionManager:
@@ -143,7 +151,7 @@ class BulkShiftDialog(QDialog):
         layout = QVBoxLayout(self)
         lbl = QLabel(
             f"Neuer Dienst für <b>{count} ausgewählte Mitarbeiter</b>.<br>"
-            "<i>Mehrere Dienste oder Bereichswechsel am selben Tag sind problemlos möglich.</i>"
+            "<i>Jeder Dienst/Einsatz wird lückenlos als eigene Zeile erfasst.</i>"
         )
         lbl.setWordWrap(True)
         layout.addWidget(lbl)
@@ -166,7 +174,7 @@ class BulkShiftDialog(QDialog):
         self.pause_spin.setSuffix(" Min")
 
         self.note_edit = QLineEdit("")
-        self.note_edit.setPlaceholderText("Optional (z. B. Einspringer, Sonderfahrt)")
+        self.note_edit.setPlaceholderText("Optional (z. B. Einspringer, Entstörer, Sonderfahrt)")
 
         form.addRow("Bereich / Art:", self.bereich_cb)
         form.addRow("Kommen:", self.kommen_edit)
@@ -238,16 +246,15 @@ class BulkAbsenceDialog(QDialog):
 
         layout = QVBoxLayout(self)
         info = QLabel(
-            f"Abwesenheit für <b>{count} ausgewählte Mitarbeiter</b> eintragen.<br>"
-            "<i>Für einen Zeitraum (z. B. AU / Urlaub) einfach Von- und Bis-Datum wählen. "
-            "Bereits gemeldete Tage (z. B. telefonische Erstmeldung) werden automatisch aktualisiert statt verdoppelt.</i>"
+            f"Abwesenheit / Bereitschaft / Feiertag für <b>{count} ausgewählte Mitarbeiter</b> eintragen.<br>"
+            "<i>Bereits gemeldete Tage werden sauber aktualisiert.</i>"
         )
         info.setWordWrap(True)
         layout.addWidget(info)
 
         form = QFormLayout()
         self.type_cb = QComboBox()
-        self.type_cb.addItems(ABWESENHEITS_TYPEN)
+        self.type_cb.addItems(ALL_ABSENCE_TYPES)
 
         self.date_from = QDateEdit(default_date)
         self.date_from.setCalendarPopup(True)
@@ -261,9 +268,9 @@ class BulkAbsenceDialog(QDialog):
         self.skip_weekends_chk.setChecked(True)
 
         self.note_edit = QLineEdit("")
-        self.note_edit.setPlaceholderText("Optional (z. B. Tel. Meldung 05:30 / AU liegt vor)")
+        self.note_edit.setPlaceholderText("Optional (z. B. Tel. Meldung / AU / Bereitschaftswoche)")
 
-        form.addRow("Abwesenheitsart:", self.type_cb)
+        form.addRow("Art:", self.type_cb)
         form.addRow("Von Datum:", self.date_from)
         form.addRow("Bis Datum:", self.date_to)
         form.addRow("", self.skip_weekends_chk)
@@ -326,8 +333,8 @@ class EditEntryDialog(QDialog):
         self.pause_spin.setSuffix(" Min")
 
         self.absence_cb = QComboBox()
-        self.absence_cb.addItems(ABWESENHEITS_TYPEN)
-        if entry.get("absence_type") in ABWESENHEITS_TYPEN:
+        self.absence_cb.addItems(ALL_ABSENCE_TYPES)
+        if entry.get("absence_type") in ALL_ABSENCE_TYPES:
             self.absence_cb.setCurrentText(entry["absence_type"])
 
         self.note_edit = QLineEdit(entry.get("note") or "")
@@ -361,10 +368,16 @@ class EditEntryDialog(QDialog):
 
 
 class EmployeeDialog(QDialog):
-    def __init__(self, bereiche: List[str], emp: Optional[Dict[str, Any]] = None, parent=None):
+    def __init__(
+        self,
+        bereiche: List[str],
+        standorte: Optional[List[str]] = None,
+        emp: Optional[Dict[str, Any]] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Mitarbeiter bearbeiten" if emp else "Neuen Mitarbeiter anlegen")
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -391,13 +404,48 @@ class EmployeeDialog(QDialog):
         if emp:
             self.bereich_cb.setCurrentText(emp["default_bereich"])
 
+        locs = list(standorte or ["Chemnitz"])
+        cur_loc = (emp.get("location_name") if emp else "") or locs[0]
+        if cur_loc not in locs:
+            locs.append(cur_loc)
+        self.loc_cb = QComboBox()
+        self.loc_cb.addItems(locs)
+        self.loc_cb.setCurrentText(cur_loc)
+
         form.addRow("Personal-Nr. (Pos):", self.pos_edit)
         form.addRow("Nachname:", self.nachname_edit)
         form.addRow("Vorname:", self.vorname_edit)
         form.addRow("Wochenstunden:", self.wstd_spin)
         form.addRow("Abwesenheitsstunden:", self.astd_spin)
         form.addRow("Standard-Bereich / Art:", self.bereich_cb)
+        form.addRow("Standort:", self.loc_cb)
         layout.addLayout(form)
+
+        # QR-Code Vorschau & Einzel-Export
+        qr_box = QVBoxLayout()
+        self.qr_lbl = QLabel()
+        self.qr_lbl.setAlignment(Qt.AlignCenter)
+        self.qr_lbl.setStyleSheet("background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 6px; padding: 6px;")
+        qr_box.addWidget(self.qr_lbl)
+
+        qr_btn_row = QHBoxLayout()
+        self.tape_cb = QComboBox()
+        self.tape_cb.addItems(["12 mm", "18 mm", "24 mm"])
+        self.tape_cb.setCurrentText("24 mm")
+        self.tape_cb.currentTextChanged.connect(self._update_qr_preview)
+        qr_btn_row.addWidget(QLabel("Bandbreite:"))
+        qr_btn_row.addWidget(self.tape_cb)
+
+        self.export_qr_btn = QPushButton("QR-Streifen (PNG) speichern")
+        self.export_qr_btn.clicked.connect(self._save_qr_png)
+        qr_btn_row.addWidget(self.export_qr_btn)
+        qr_box.addLayout(qr_btn_row)
+        layout.addLayout(qr_box)
+
+        self.pos_edit.textChanged.connect(self._update_qr_preview)
+        self.nachname_edit.textChanged.connect(self._update_qr_preview)
+        self.vorname_edit.textChanged.connect(self._update_qr_preview)
+        self._update_qr_preview()
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("Speichern")
@@ -405,3 +453,43 @@ class EmployeeDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _tape_mm(self) -> int:
+        txt = self.tape_cb.currentText().replace("mm", "").strip()
+        try:
+            return int(txt)
+        except ValueError:
+            return 24
+
+    def _current_emp_dict(self) -> Dict[str, Any]:
+        return {
+            "pos_nr": self.pos_edit.text(),
+            "nachname": self.nachname_edit.text(),
+            "vorname": self.vorname_edit.text(),
+        }
+
+    def _update_qr_preview(self) -> None:
+        ok, msg, png_bytes = generate_qr_label_image(self._current_emp_dict(), tape_mm=self._tape_mm())
+        if not ok:
+            self.qr_lbl.setPixmap(QPixmap())
+            self.qr_lbl.setText(msg)
+            self.export_qr_btn.setEnabled(False)
+            return
+        qimg = QImage.fromData(png_bytes, "PNG")
+        pix = QPixmap.fromImage(qimg).scaledToHeight(64, Qt.SmoothTransformation)
+        self.qr_lbl.setText("")
+        self.qr_lbl.setPixmap(pix)
+        self.export_qr_btn.setEnabled(True)
+
+    def _save_qr_png(self) -> None:
+        pnr = self.pos_edit.text().strip() or "MA"
+        nm = f"{self.nachname_edit.text().strip()}_{self.vorname_edit.text().strip()}".strip("_") or "QR"
+        default_name = f"QR_{pnr}_{nm}_{self._tape_mm()}mm.png"
+        out_path, _ = QFileDialog.getSaveFileName(self, "QR-Streifen als PNG speichern", default_name, "PNG (*.png)")
+        if not out_path:
+            return
+        ok, msg = export_single_qr_png(self._current_emp_dict(), out_path, tape_mm=self._tape_mm())
+        if ok:
+            QMessageBox.information(self, "QR-Etikett", msg)
+        else:
+            QMessageBox.warning(self, "QR-Etikett", msg)

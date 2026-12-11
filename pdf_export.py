@@ -1,6 +1,8 @@
 import calendar
+import os
+import subprocess
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -9,8 +11,34 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from database import count_workdays_in_month, format_hours_signed, format_minutes_as_hours
+from holidays_util import get_holiday_dates_for_month
 
 WEEKDAYS_DE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+
+def print_pdf_to_printer(pdf_path: str, printer_name: Optional[str] = None) -> Tuple_or_str := tuple[bool, str]:
+    if not os.path.exists(pdf_path):
+        return False, f"PDF-Datei nicht gefunden: {pdf_path}"
+    try:
+        if os.name == "nt":
+            if printer_name and printer_name.strip():
+                # Print via PowerShell Start-Process -Verb PrintTo without changing system default printer
+                ps_cmd = (
+                    f"$p = '{pdf_path.replace(chr(39), chr(39)*2)}'; "
+                    f"$pr = '{printer_name.replace(chr(39), chr(39)*2)}'; "
+                    f"Start-Process -FilePath $p -Verb PrintTo -ArgumentList $pr -WindowStyle Hidden"
+                )
+                subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_cmd], shell=False)
+                return True, f"Druckauftrag an '{printer_name}' gesendet."
+            else:
+                os.startfile(pdf_path, "print")
+                return True, "Druckauftrag gesendet."
+        else:
+            cmd = ["lp", "-d", printer_name, pdf_path] if printer_name else ["lp", pdf_path]
+            subprocess.Popen(cmd, shell=False)
+            return True, "Druckauftrag gesendet."
+    except Exception as exc:
+        return False, f"Fehler beim Senden an den Drucker: {exc}"
 
 
 def export_monthly_pdf(
@@ -20,11 +48,13 @@ def export_monthly_pdf(
     month: int,
     bereich_filter: str,
     rows: List[Dict[str, Any]],
+    state: str = "Sachsen",
 ) -> None:
     days_in_month = calendar.monthrange(year, month)[1]
     weekend_days = {
         d for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() >= 5
     }
+    hol_days = get_holiday_dates_for_month(year, month, state=state)
 
     doc = SimpleDocTemplate(
         output_path,
@@ -87,6 +117,10 @@ def export_monthly_pdf(
         col_i = 2 + d
         style_cmds.append(("BACKGROUND", (col_i, 0), (col_i, len(rows)), colors.HexColor("#F1F5F9")))
 
+    for d in hol_days:
+        col_i = 2 + d
+        style_cmds.append(("BACKGROUND", (col_i, 0), (col_i, len(rows)), colors.HexColor("#DBEAFE")))
+
     for col_i, row_i in yellow_cells:
         style_cmds.append(("BACKGROUND", (col_i, row_i), (col_i, row_i), colors.HexColor("#FEF08A")))
 
@@ -102,9 +136,10 @@ def export_employee_pdf(
     year: int,
     month: int,
     entries: List[Dict[str, Any]],
+    state: str = "Sachsen",
 ) -> None:
     days_in_month = calendar.monthrange(year, month)[1]
-    workdays = count_workdays_in_month(year, month)
+    workdays = count_workdays_in_month(year, month, state=state)
     soll_hours = (float(emp["wochenstunden"]) / 5.0) * workdays
 
     by_day: Dict[int, List[Dict[str, Any]]] = {}
@@ -133,7 +168,7 @@ def export_employee_pdf(
 
     meta_data = [
         ["Mitarbeiter:", f"{emp['nachname']}, {emp['vorname']}", "Personal-Nr.:", emp["pos_nr"]],
-        ["Standard-Bereich:", emp["default_bereich"], "Wochenstunden:", f"{emp['wochenstunden']:.2f} Std.".replace(".", ",")],
+        ["Standard-Bereich:", emp["default_bereich"], "Standort:", emp.get("location_name") or state],
     ]
     meta_tbl = Table(meta_data, colWidths=[32 * mm, 68 * mm, 32 * mm, 48 * mm])
     meta_tbl.setStyle(TableStyle([
@@ -145,7 +180,7 @@ def export_employee_pdf(
     elements.append(meta_tbl)
     elements.append(Spacer(1, 4 * mm))
 
-    table_data = [["Datum", "Tag", "Bereich", "Arbeitszeit / Status", "Notiz", "Ist-Std."]]
+    table_data = [["Datum", "Tag", "Bereich", "Arbeitszeit / Status", "Notiz", "Ist (HH:MM)"]]
     style_cmds = [
         ("FONTSIZE", (0, 0), (-1, -1), 8),
         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
@@ -169,36 +204,22 @@ def export_employee_pdf(
             if wd_idx >= 5:
                 style_cmds.append(("BACKGROUND", (0, d), (-1, d), colors.HexColor("#F1F5F9")))
         else:
-            bereiche = sorted({x["bereich"] for x in d_entries})
-            desc_parts = []
-            note_parts = []
-            day_mins = 0
-            day_mod = False
             for x in d_entries:
-                day_mins += int(x["net_minutes"] or 0)
-                if x.get("is_modified"):
-                    day_mod = True
+                x_mins = int(x["net_minutes"] or 0)
                 if x["entry_type"] == "ABSENCE":
-                    desc_parts.append(f"Abwesenheit: {x['absence_type']}")
+                    desc = f"{x['absence_type']}"
                 else:
                     g_txt = x["gehen"] if x["gehen"] else "offen"
                     p_txt = f" (P: {x['pause_min']}m)" if x["pause_min"] else ""
-                    desc_parts.append(f"{x['kommen']} - {g_txt}{p_txt}")
-                if x.get("note"):
-                    note_parts.append(x["note"])
-
-            table_data.append([
-                f"{d:02d}.{month:02d}.{year}",
-                wd_str,
-                ", ".join(bereiche),
-                " | ".join(desc_parts),
-                " | ".join(note_parts),
-                format_minutes_as_hours(day_mins),
-            ])
-            if day_mod:
-                style_cmds.append(("BACKGROUND", (0, d), (-1, d), colors.HexColor("#FEF08A")))
-            elif wd_idx >= 5:
-                style_cmds.append(("BACKGROUND", (0, d), (-1, d), colors.HexColor("#F1F5F9")))
+                    desc = f"{x['kommen']} - {g_txt}{p_txt}"
+                table_data.append([
+                    f"{d:02d}.{month:02d}.{year}",
+                    wd_str,
+                    x["bereich"],
+                    desc,
+                    x.get("note") or "",
+                    format_minutes_as_hours(x_mins),
+                ])
 
     col_widths = [22 * mm, 12 * mm, 22 * mm, 64 * mm, 42 * mm, 18 * mm]
     tbl = Table(table_data, colWidths=col_widths, repeatRows=1)
@@ -207,9 +228,9 @@ def export_employee_pdf(
     elements.append(Spacer(1, 5 * mm))
 
     sum_data = [[
-        f"Gesamt Ist: {format_minutes_as_hours(total_minutes)} Std.",
-        f"Monats-Soll ({workdays} AT): {soll_hours:.2f} Std.".replace(".", ","),
-        f"Differenz: {format_hours_signed(diff_hours)} Std.",
+        f"Gesamt Ist: {format_minutes_as_hours(total_minutes)}",
+        f"Monats-Soll ({workdays} AT): {format_hours_signed(soll_hours).lstrip('+')}",
+        f"Differenz: {format_hours_signed(diff_hours)}",
     ]]
     sum_tbl = Table(sum_data, colWidths=[60 * mm, 60 * mm, 60 * mm])
     sum_tbl.setStyle(TableStyle([

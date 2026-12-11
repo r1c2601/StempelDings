@@ -4,7 +4,27 @@ import sys
 from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.3.5"
+APP_VERSION = "v1.4.0"
+
+GERMAN_STATES = [
+    "Bundeseinheitlich (Bund)",
+    "Baden-Württemberg",
+    "Bayern",
+    "Berlin",
+    "Brandenburg",
+    "Bremen",
+    "Hamburg",
+    "Hessen",
+    "Mecklenburg-Vorpommern",
+    "Niedersachsen",
+    "Nordrhein-Westfalen",
+    "Rheinland-Pfalz",
+    "Saarland",
+    "Sachsen",
+    "Sachsen-Anhalt",
+    "Schleswig-Holstein",
+    "Thüringen",
+]
 
 
 def get_exe_dir() -> str:
@@ -15,6 +35,10 @@ def get_exe_dir() -> str:
 
 def get_path_config_file() -> str:
     return os.path.join(get_exe_dir(), "path_config.json")
+
+
+def get_header_config_file() -> str:
+    return os.path.join(get_exe_dir(), "table_headers.json")
 
 
 def get_default_data_dir() -> str:
@@ -50,6 +74,37 @@ def save_path_config(data_dir: str, db_filename: str = "zeiterfassung.db") -> st
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     return cfg_path
+
+
+def load_header_config() -> Dict[str, Any]:
+    hp = get_header_config_file()
+    if os.path.exists(hp):
+        try:
+            with open(hp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_header_config(data: Dict[str, Any]) -> None:
+    hp = get_header_config_file()
+    try:
+        with open(hp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def reset_header_config() -> None:
+    hp = get_header_config_file()
+    if os.path.exists(hp):
+        try:
+            os.remove(hp)
+        except Exception:
+            pass
 
 
 def resolve_db_path() -> Tuple[str, bool, str]:
@@ -112,6 +167,9 @@ AUDIT_ACTION_LABELS = {
     "DEPT_CREATE": "Bereich angelegt",
     "DEPT_RENAME": "Bereich umbenannt",
     "DEPT_DELETE": "Bereich gelöscht",
+    "LOC_CREATE": "Standort angelegt",
+    "LOC_RENAME": "Standort umbenannt",
+    "LOC_DELETE": "Standort gelöscht",
     "SETTING_UPDATE": "Einstellung geändert",
     "FLAGS_CLEARED": "Markierungen freigegeben",
     "DB_BACKUP": "Datenbank-Backup",
