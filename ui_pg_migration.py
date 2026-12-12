@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from config import load_db_backend_config, save_db_backend_config
 from pg_migration import is_postgres_driver_available, migrate_sqlite_to_postgres, test_postgres_connection
 
 
@@ -25,8 +26,10 @@ class PostgresMigrationDialog(QDialog):
         self.migration_succeeded = False
         self.last_summary = ""
 
-        self.setWindowTitle("SQLite nach PostgreSQL migrieren")
-        self.setMinimumWidth(520)
+        cfg = load_db_backend_config()
+
+        self.setWindowTitle("PostgreSQL-Verbindung & Migration (SQLite → PostgreSQL)")
+        self.setMinimumWidth(540)
 
         layout = QVBoxLayout(self)
 
@@ -37,33 +40,39 @@ class PostgresMigrationDialog(QDialog):
         drv_ok, drv_msg = is_postgres_driver_available()
         drv_badge = QLabel(drv_msg)
         drv_badge.setWordWrap(True)
-        if drv_ok:
-            drv_badge.setStyleSheet(
-                "background: #DCFCE7; color: #166534; padding: 6px 10px; border-radius: 6px; font-weight: 600;"
-            )
-        else:
-            drv_badge.setStyleSheet(
-                "background: #FEF3C7; color: #92400E; padding: 6px 10px; border-radius: 6px; font-weight: 600;"
-            )
+        drv_badge.setStyleSheet(
+            "background: #DCFCE7; color: #166534; padding: 6px 10px; border-radius: 6px; font-weight: 600;"
+            if drv_ok
+            else "background: #FEF3C7; color: #92400E; padding: 6px 10px; border-radius: 6px; font-weight: 600;"
+        )
         layout.addWidget(drv_badge)
 
         form = QFormLayout()
-        self.host_edit = QLineEdit("localhost")
+        self.backend_cb = QComboBox()
+        self.backend_cb.addItem("SQLite (Standard für 1–2 Arbeitsplätze)", "sqlite")
+        self.backend_cb.addItem("PostgreSQL (Mehrbenutzer-Zielsystem)", "postgres")
+        b_idx = self.backend_cb.findData(cfg.get("backend", "sqlite"))
+        if b_idx >= 0:
+            self.backend_cb.setCurrentIndex(b_idx)
+
+        self.host_edit = QLineEdit(str(cfg.get("host", "localhost")))
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1, 65535)
-        self.port_spin.setValue(5432)
+        self.port_spin.setValue(int(cfg.get("port", 5432) or 5432))
 
-        self.db_edit = QLineEdit("zeiterfassung")
-        self.user_edit = QLineEdit("postgres")
-        self.pass_edit = QLineEdit("")
+        self.db_edit = QLineEdit(str(cfg.get("dbname", "zeiterfassung")))
+        self.user_edit = QLineEdit(str(cfg.get("user", "postgres")))
+        self.pass_edit = QLineEdit(str(cfg.get("password", "")))
         self.pass_edit.setEchoMode(QLineEdit.Password)
 
         self.ssl_cb = QComboBox()
         self.ssl_cb.addItems(["prefer", "disable", "require"])
+        self.ssl_cb.setCurrentText(str(cfg.get("sslmode", "prefer")))
 
         self.truncate_chk = QCheckBox("Vorhandene Daten in den PostgreSQL-Tabellen vorher leeren (TRUNCATE)")
         self.truncate_chk.setChecked(True)
 
+        form.addRow("Aktives Datenbank-Backend:", self.backend_cb)
         form.addRow("PostgreSQL Host / IP:", self.host_edit)
         form.addRow("Port:", self.port_spin)
         form.addRow("Datenbankname:", self.db_edit)
@@ -74,6 +83,10 @@ class PostgresMigrationDialog(QDialog):
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
+        self.save_cfg_btn = QPushButton("Verbindung speichern")
+        self.save_cfg_btn.clicked.connect(self._on_save_config)
+        btn_row.addWidget(self.save_cfg_btn)
+
         self.test_btn = QPushButton("Verbindung testen")
         self.test_btn.clicked.connect(self._on_test)
         btn_row.addWidget(self.test_btn)
@@ -87,8 +100,8 @@ class PostgresMigrationDialog(QDialog):
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setMaximumHeight(150)
-        self.log_box.setPlaceholderText("Migrations-Protokoll...")
+        self.log_box.setMaximumHeight(140)
+        self.log_box.setPlaceholderText("Migrations- und Verbindungs-Protokoll...")
         layout.addWidget(self.log_box)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
@@ -99,6 +112,19 @@ class PostgresMigrationDialog(QDialog):
 
     def _append_log(self, text: str) -> None:
         self.log_box.appendPlainText(text)
+
+    def _on_save_config(self) -> None:
+        save_db_backend_config({
+            "backend": self.backend_cb.currentData(),
+            "host": self.host_edit.text().strip(),
+            "port": self.port_spin.value(),
+            "dbname": self.db_edit.text().strip(),
+            "user": self.user_edit.text().strip(),
+            "password": self.pass_edit.text(),
+            "sslmode": self.ssl_cb.currentText(),
+        })
+        self._append_log(f"Konfiguration gespeichert (Backend: {self.backend_cb.currentData()}).")
+        QMessageBox.information(self, "Gespeichert", "Datenbank- und PostgreSQL-Verbindungsdaten wurden dauerhaft gespeichert.")
 
     def _on_test(self) -> None:
         self.log_box.clear()
@@ -112,25 +138,19 @@ class PostgresMigrationDialog(QDialog):
             self.ssl_cb.currentText(),
         )
         self._append_log(msg)
-        if ok:
-            QMessageBox.information(self, "Verbindung OK", msg)
-        else:
-            QMessageBox.warning(self, "Verbindungsfehler", msg)
+        (QMessageBox.information if ok else QMessageBox.warning)(self, "Verbindungstest", msg)
 
     def _on_migrate(self) -> None:
         if not self.db_edit.text().strip() or not self.host_edit.text().strip():
             QMessageBox.warning(self, "Eingabe fehlt", "Bitte Host und Datenbankname angeben.")
             return
-
         if self.truncate_chk.isChecked():
-            ans = QMessageBox.question(
+            if QMessageBox.question(
                 self,
                 "Zieltabelle(n) leeren?",
                 "Sollen vorhandene Datensätze in den Zieltabellen der PostgreSQL-Datenbank vor dem Import geleert werden?",
-            )
-            if ans != QMessageBox.Yes:
+            ) != QMessageBox.Yes:
                 return
-
         self.log_box.clear()
         self.migrate_btn.setEnabled(False)
         try:

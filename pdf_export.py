@@ -8,11 +8,31 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from database import count_workdays_in_month, format_hours_signed, format_minutes_as_hours
 
 WEEKDAYS_DE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+
+def _build_pdf_header_block(title_html: str, style, logo_path: str, total_width_mm: float):
+    title_p = Paragraph(title_html, style)
+    if logo_path and os.path.exists(logo_path):
+        try:
+            logo_img = RLImage(logo_path, width=32 * mm, height=12 * mm, kind="proportional")
+            hdr_tbl = Table([[title_p, logo_img]], colWidths=[(total_width_mm - 34) * mm, 34 * mm])
+            hdr_tbl.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            return hdr_tbl
+        except Exception:
+            pass
+    return title_p
+
 
 
 def print_pdf_to_printer(pdf_path: str, printer_name: Optional[str] = None) -> tuple[bool, str]:
@@ -47,6 +67,7 @@ def export_monthly_pdf(
     bereich_filter: str,
     rows: List[Dict[str, Any]],
     state: str = "Sachsen",
+    logo_path: str = "",
 ) -> None:
     days_in_month = calendar.monthrange(year, month)[1]
     weekend_days = {
@@ -64,11 +85,7 @@ def export_monthly_pdf(
     styles = getSampleStyleSheet()
     elements = []
 
-    title = Paragraph(
-        f"<b>{app_title} – Monatsübersicht {month:02d}/{year} (Bereich: {bereich_filter})</b>",
-        styles["Heading2"],
-    )
-    elements.append(title)
+    elements.append(_build_pdf_header_block(f"<b>{app_title} – Monatsübersicht {month:02d}/{year} (Bereich: {bereich_filter})</b>", styles["Heading2"], logo_path, 285.0))
     elements.append(Spacer(1, 3 * mm))
 
     header = (
@@ -145,6 +162,7 @@ def export_employee_pdf(
     month: int,
     entries: List[Dict[str, Any]],
     state: str = "Sachsen",
+    logo_path: str = "",
 ) -> None:
     days_in_month = calendar.monthrange(year, month)[1]
     workdays = count_workdays_in_month(year, month, state=state)
@@ -171,7 +189,7 @@ def export_employee_pdf(
     styles = getSampleStyleSheet()
     elements = []
 
-    elements.append(Paragraph(f"<b>{app_title} – Arbeitszeitnachweis {month:02d}/{year}</b>", styles["Heading2"]))
+    elements.append(_build_pdf_header_block(f"<b>{app_title} – Arbeitszeitnachweis {month:02d}/{year}</b>", styles["Heading2"], logo_path, 182.0))
     elements.append(Spacer(1, 2 * mm))
 
     meta_data = [

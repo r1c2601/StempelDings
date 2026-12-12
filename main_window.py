@@ -443,6 +443,19 @@ class MainWindow(QMainWindow):
         scan_bar.addWidget(self.scan_status_lbl, 1)
         layout.addLayout(scan_bar)
 
+        self.open_prev_banner = QHBoxLayout()
+        self.open_prev_lbl = QLabel("")
+        self.open_prev_lbl.setStyleSheet("background: #FEF3C7; color: #92400E; padding: 5px 10px; border-radius: 6px; font-weight: 600;")
+        self.open_prev_lbl.setVisible(False)
+        self.open_prev_jump_btn = QPushButton("Zum offenen Tag springen")
+        self.open_prev_jump_btn.setObjectName("SecondaryBtn")
+        self.open_prev_jump_btn.setVisible(False)
+        self.open_prev_jump_btn.clicked.connect(self._jump_to_open_prev_shift)
+        self._open_prev_date_str = ""
+        self.open_prev_banner.addWidget(self.open_prev_lbl, 1)
+        self.open_prev_banner.addWidget(self.open_prev_jump_btn)
+        layout.addLayout(self.open_prev_banner)
+
         fbar = QHBoxLayout()
         self.daily_search = QLineEdit()
         self.daily_search.setPlaceholderText("Tabelle filtern (Name oder Personal-Nr.)...")
@@ -548,6 +561,12 @@ class MainWindow(QMainWindow):
 
         self.qr_scan_input.setFocus()
 
+    def _jump_to_open_prev_shift(self) -> None:
+        if self._open_prev_date_str:
+            qd = QDate.fromString(self._open_prev_date_str, "yyyy-MM-dd")
+            if qd.isValid():
+                self.daily_date.setDate(qd)
+
     def _set_daily_filter(self, key: str) -> None:
         self.current_bereich_filter = key
         self.refresh_daily_view()
@@ -572,6 +591,18 @@ class MainWindow(QMainWindow):
         )
 
         work_date = self.daily_date.date().toString("yyyy-MM-dd")
+        prev_open = self.repo.find_earliest_open_shift_before(work_date)
+        if prev_open:
+            self._open_prev_date_str = prev_open["work_date"]
+            self.open_prev_lbl.setText(
+                f"Offene Buchung vom {prev_open['work_date']}: {prev_open['nachname']}, {prev_open['vorname']} (Kommen {prev_open['kommen']})"
+            )
+            self.open_prev_lbl.setVisible(True)
+            self.open_prev_jump_btn.setVisible(True)
+        else:
+            self._open_prev_date_str = ""
+            self.open_prev_lbl.setVisible(False)
+            self.open_prev_jump_btn.setVisible(False)
         search = self.daily_search.text().strip().lower()
         employees = self.repo.list_employees(include_inactive=False)
         entries = self.repo.get_entries_for_date(work_date)
@@ -1027,8 +1058,7 @@ class MainWindow(QMainWindow):
         out_path, _ = QFileDialog.getSaveFileName(self, "CSV-Export speichern", default_name, "CSV (*.csv)")
         if not out_path:
             return
-        entries = self.repo.get_entries_for_month_export(year, month, bereich_filter=self.month_bereich_filter)
-        ok, msg = self.repo.export_entries_custom_csv(out_path, entries, tpl)
+        ok, msg = self.repo.export_composer_csv(out_path, year, month, self.month_bereich_filter, tpl)
         if ok:
             QMessageBox.information(self, "CSV-Export", msg)
         else:
@@ -1041,7 +1071,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Monatsübersicht als PDF speichern", f"Monatsuebersicht_{year}_{month:02d}_{self.month_bereich_filter}.pdf", "PDF (*.pdf)")
         if not path:
             return
-        export_monthly_pdf(path, self.repo.get_app_title(), year, month, self.month_bereich_filter, rows)
+        export_monthly_pdf(path, self.repo.get_app_title(), year, month, self.month_bereich_filter, rows, logo_path=self.repo.get_logo_path())
         QMessageBox.information(self, "PDF erstellt", f"Monats-PDF gespeichert unter:\n{path}{self._maybe_print_pdf(path)}")
 
     def _month_export_single_employee_pdf(self) -> None:
@@ -1066,6 +1096,7 @@ class MainWindow(QMainWindow):
             month,
             self.repo.get_entries_for_employee_month(emp["id"], year, month),
             state=self.repo.get_state_for_department(emp.get("default_bereich") or ""),
+            logo_path=self.repo.get_logo_path(),
         )
         QMessageBox.information(self, "PDF erstellt", f"Arbeitszeitnachweis gespeichert unter:\n{path}{self._maybe_print_pdf(path)}")
 
@@ -1296,6 +1327,12 @@ class MainWindow(QMainWindow):
             self.audit_table.setItem(r, 2, QTableWidgetItem(AUDIT_ACTION_LABELS.get(lg["action"], lg["action"])))
             self.audit_table.setItem(r, 3, QTableWidgetItem(lg["target_label"]))
             self.audit_table.setItem(r, 4, QTableWidgetItem(lg["diff_summary"]))
+            if "in klärung" in f"{lg['target_label']} {lg['diff_summary']}".lower():
+                for c_i in range(5):
+                    cell_it = self.audit_table.item(r, c_i)
+                    if cell_it:
+                        cell_it.setBackground(QColor("#7F1D1D"))
+                        cell_it.setForeground(QColor("#FFFFFF"))
         self._apply_saved_header_state("audit_table", self.audit_table.horizontalHeader())
 
     # ---------------- SEITE 4: BENUTZERVERWALTUNG ----------------

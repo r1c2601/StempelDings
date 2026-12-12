@@ -1084,7 +1084,7 @@ class DatabaseRepository:
                 )
                 VALUES (?, ?, ?, 'SHIFT', ?, '', 0, '', 0, 'in Klärung: Mehrfach-/Zusatzscan', 0, 1, ?, ?)
                 """,
-                (eid, d_str, emp["default_bereich"], now_hm, now_ts, now_ts),
+                (eid, d_str, "in Klärung", now_hm, now_ts, now_ts),
             )
             return "manual", f"in Klärung ({full_name}): Zusatzscan {now_hm} am {d_str} unter 'in Klärung' markiert."
 
@@ -1248,7 +1248,7 @@ class DatabaseRepository:
             pause_min = int(pause_min or 0)
             absence_type = absence_type.strip()
             note_clean = (note or "").strip()
-            clar_val = 0 if clear_clarification else int(old_d.get("needs_clarification") or 0)
+            clar_val = 0 if (clear_clarification or (bereich_clean and bereich_clean != "in Klärung")) else int(old_d.get("needs_clarification") or 0)
 
             if entry_type == "ABSENCE":
                 kommen = gehen = ""
@@ -1430,3 +1430,103 @@ class DatabaseRepository:
             else:
                 rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
+
+    def find_earliest_open_shift_before(self, before_date: str) -> Optional[Dict[str, Any]]:
+        """Liefert den ältesten noch offenen Dienst vor dem angegebenen Datum (YYYY-MM-DD)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT t.id, t.work_date, t.kommen, t.bereich, e.pos_nr, e.nachname, e.vorname
+                FROM time_entries t
+                JOIN employees e ON e.id = t.employee_id
+                WHERE t.work_date < ?
+                  AND t.entry_type = 'SHIFT'
+                  AND (t.gehen IS NULL OR TRIM(t.gehen) = '')
+                ORDER BY t.work_date ASC, t.id ASC
+                LIMIT 1
+                """,
+                (before_date,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def export_composer_csv(
+        self,
+        out_path: str,
+        year: int,
+        month: int,
+        bereich_filter: str,
+        template: Dict[str, Any],
+    ) -> Tuple[bool, str]:
+        """Flexibler CSV-Export-Composer: Einzelbuchungen oder Monatssummen, Alias-Spalten, Fester Wert/Leer, Datums-/Zeitformat."""
+        mode = template.get("mode", "entries")  # "entries" oder "monthly"
+        delim = (template.get("delimiter") or ";")[:1] or ";"
+        inc_hdr = bool(template.get("include_header", True))
+        date_fmt = template.get("date_format", "DD.MM.YYYY")
+        time_fmt = template.get("time_format", "HH:MM")  # "HH:MM" oder "DEC"
+        col_specs = template.get("column_specs")
+        if not isinstance(col_specs, list) or not col_specs:
+            col_specs = [
+                {"field": c, "header": c, "fixed_value": ""}
+                for c in (template.get("columns") or [])
+            ]
+
+        def fmt_date(d_str: str) -> str:
+            if not d_str or len(d_str) != 10 or "-" not in d_str:
+                return d_str
+            y, m, d = d_str.split("-")
+            if date_fmt == "DD.MM.YYYY":
+                return f"{d}.{m}.{y}"
+            return d_str
+
+        def fmt_mins(mins: int) -> str:
+            if time_fmt == "DEC":
+                return f"{int(mins or 0) / 60.0:.2f}".replace(".", ",")
+            return format_minutes_as_hours(int(mins or 0))
+
+        try:
+            with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f, delimiter=delim)
+                if inc_hdr:
+                    writer.writerow([str(s.get("header") or s.get("field") or "") for s in col_specs])
+
+                if mode == "monthly":
+                    rows = [
+                        r for r in self.get_monthly_matrix(year, month)
+                        if bereich_filter == "ALLE" or r["bereich"] == bereich_filter
+                    ]
+                    month_label = f"{month:02d}/{year}" if date_fmt == "DD.MM.YYYY" else f"{year:04d}-{month:02d}"
+                    for r in rows:
+                        out_row = []
+                        for s in col_specs:
+                            fld = s.get("field", "")
+                            if fld == "fixed_empty":
+                                out_row.append(str(s.get("fixed_value") or ""))
+                            elif fld == "work_date":
+                                out_row.append(month_label)
+                            elif fld in ("net_hhmm", "net_hours_dec"):
+                                out_row.append(fmt_mins(int(r.get("total_minutes") or 0)))
+                            else:
+                                out_row.append(str(r.get(fld) if r.get(fld) is not None else ""))
+                        writer.writerow(out_row)
+                    return True, f"CSV-Export (Monatssummen, {len(rows)} Zeilen) gespeichert unter:\n{out_path}"
+                else:
+                    entries = self.get_entries_for_month_export(year, month, bereich_filter=bereich_filter)
+                    for e in entries:
+                        mins = int(e.get("net_minutes") or 0)
+                        out_row = []
+                        for s in col_specs:
+                            fld = s.get("field", "")
+                            if fld == "fixed_empty":
+                                out_row.append(str(s.get("fixed_value") or ""))
+                            elif fld == "work_date":
+                                out_row.append(fmt_date(str(e.get("work_date") or "")))
+                            elif fld == "net_hhmm":
+                                out_row.append(format_minutes_as_hours(mins) if time_fmt == "HH:MM" else fmt_mins(mins))
+                            elif fld == "net_hours_dec":
+                                out_row.append(f"{mins / 60.0:.2f}".replace(".", ",") if time_fmt == "DEC" else fmt_mins(mins))
+                            else:
+                                out_row.append(str(e.get(fld) if e.get(fld) is not None else ""))
+                        writer.writerow(out_row)
+                    return True, f"CSV-Export (Einzelbuchungen, {len(entries)} Zeilen) gespeichert unter:\n{out_path}"
+        except Exception as exc:
+            return False, f"CSV-Export fehlgeschlagen: {exc}"

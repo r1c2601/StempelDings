@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.4.3"
+APP_VERSION = "v1.5.0"
 
 GERMAN_STATES = [
     "Bundeseinheitlich (Bund)",
@@ -54,6 +54,7 @@ AVAILABLE_EXPORT_COLUMNS = [
     ("net_hhmm", "Netto (HH:MM)"),
     ("net_hours_dec", "Netto (Dezimal)"),
     ("note", "Notiz"),
+    ("fixed_empty", "Fester Wert / Leer"),
 ]
 
 DEFAULT_EXPORT_TEMPLATES: Dict[str, Dict[str, Any]] = {
@@ -244,3 +245,47 @@ AUDIT_ACTION_LABELS = {
     "DB_PATH_CHANGE": "Datenbankpfad geändert",
     "PG_MIGRATION": "PostgreSQL-Migration",
 }
+
+DEFAULT_DB_BACKEND_CONFIG: Dict[str, Any] = {
+    "backend": "sqlite",  # "sqlite" oder "postgres"
+    "host": "localhost",
+    "port": 5432,
+    "dbname": "zeiterfassung",
+    "user": "postgres",
+    "password": "",
+    "sslmode": "prefer",
+}
+
+
+def load_db_backend_config() -> Dict[str, Any]:
+    cfg = load_path_config()
+    out = dict(DEFAULT_DB_BACKEND_CONFIG)
+    pg = cfg.get("postgres")
+    if isinstance(pg, dict):
+        out.update(pg)
+    if cfg.get("backend") in ("sqlite", "postgres"):
+        out["backend"] = cfg["backend"]
+    return out
+
+
+def save_db_backend_config(backend_cfg: Dict[str, Any]) -> str:
+    cfg_path = get_path_config_file()
+    current: Dict[str, Any] = {
+        "data_dir": get_default_data_dir(),
+        "db_filename": "zeiterfassung.db",
+    }
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                current.update(loaded)
+        except Exception:
+            pass
+    merged = dict(DEFAULT_DB_BACKEND_CONFIG)
+    merged.update(backend_cfg or {})
+    current["backend"] = merged.get("backend", "sqlite")
+    current["postgres"] = merged
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(current, f, ensure_ascii=False, indent=2)
+    return cfg_path

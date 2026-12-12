@@ -507,8 +507,8 @@ class CsvExportComposerDialog(QDialog):
         self.actor_username = actor_username
         self.templates = repo.get_export_templates()
 
-        self.setWindowTitle("CSV-Export-Composer (z. B. Disponic)")
-        self.setMinimumWidth(460)
+        self.setWindowTitle("CSV-Export-Composer (z. B. Disponic, Steuerberater)")
+        self.setMinimumWidth(520)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -518,22 +518,42 @@ class CsvExportComposerDialog(QDialog):
         self.tpl_cb.currentTextChanged.connect(self._load_selected_tpl)
 
         self.tpl_name_edit = QLineEdit()
+        self.mode_cb = QComboBox()
+        self.mode_cb.addItem("Einzelbuchungen", "entries")
+        self.mode_cb.addItem("Monatssummen", "monthly")
+
         self.delim_cb = QComboBox()
-        self.delim_cb.addItems([";", ",", "\t"])
+        self.delim_cb.addItems([";", ","])
+
+        self.date_fmt_cb = QComboBox()
+        self.date_fmt_cb.addItems(["DD.MM.YYYY", "YYYY-MM-DD"])
+
+        self.time_fmt_cb = QComboBox()
+        self.time_fmt_cb.addItem("HH:MM", "HH:MM")
+        self.time_fmt_cb.addItem("Dezimalstunden (z. B. 7,50)", "DEC")
+
+        self.fixed_val_edit = QLineEdit("")
+        self.fixed_val_edit.setPlaceholderText("Wert für Feld 'Fester Wert / Leer' (optional)")
+
         self.hdr_chk = QCheckBox("Kopfzeile mit exportieren")
         self.hdr_chk.setChecked(True)
 
         form.addRow("Vorlage wählen:", self.tpl_cb)
         form.addRow("Vorlagenname:", self.tpl_name_edit)
+        form.addRow("Export-Modus:", self.mode_cb)
         form.addRow("Trennzeichen:", self.delim_cb)
+        form.addRow("Datumsformat:", self.date_fmt_cb)
+        form.addRow("Zeitformat:", self.time_fmt_cb)
+        form.addRow("Fester Wert:", self.fixed_val_edit)
         form.addRow("", self.hdr_chk)
         layout.addLayout(form)
 
-        layout.addWidget(QLabel("Export-Spalten (per Haken aktivieren):"))
+        layout.addWidget(QLabel("Export-Spalten (per Haken aktivieren, Doppelklick für eigenen Spaltennamen):"))
         self.col_list = QListWidget()
         for col_key, col_lbl in AVAILABLE_EXPORT_COLUMNS:
-            it = QListWidgetItem(f"{col_lbl} ({col_key})")
-            it.setData(Qt.UserRole, col_key)
+            it = QListWidgetItem(col_lbl)
+            it.setData(Qt.UserRole, {"field": col_key, "header": col_lbl})
+            it.setFlags(it.flags() | Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
             it.setCheckState(Qt.Unchecked)
             self.col_list.addItem(it)
         layout.addWidget(self.col_list)
@@ -557,27 +577,43 @@ class CsvExportComposerDialog(QDialog):
         if not tpl:
             return
         self.tpl_name_edit.setText(name)
-        delim = tpl.get("delimiter", ";")
-        self.delim_cb.setCurrentText("\t" if delim == "	" else delim)
+        m_idx = self.mode_cb.findData(tpl.get("mode", "entries"))
+        if m_idx >= 0:
+            self.mode_cb.setCurrentIndex(m_idx)
+        self.delim_cb.setCurrentText(tpl.get("delimiter", ";") if tpl.get("delimiter", ";") in (";", ",") else ";")
+        self.date_fmt_cb.setCurrentText(tpl.get("date_format", "DD.MM.YYYY"))
+        t_idx = self.time_fmt_cb.findData(tpl.get("time_format", "HH:MM"))
+        if t_idx >= 0:
+            self.time_fmt_cb.setCurrentIndex(t_idx)
+        self.fixed_val_edit.setText(str(tpl.get("fixed_value") or ""))
         self.hdr_chk.setChecked(bool(tpl.get("include_header", True)))
         selected = set(tpl.get("columns") or [])
         for i in range(self.col_list.count()):
             it = self.col_list.item(i)
-            key = it.data(Qt.UserRole)
-            it.setCheckState(Qt.Checked if key in selected else Qt.Unchecked)
+            meta = it.data(Qt.UserRole)
+            it.setCheckState(Qt.Checked if meta["field"] in selected else Qt.Unchecked)
 
     def current_template(self) -> Dict[str, Any]:
-        delim_raw = self.delim_cb.currentText()
-        delim = "	" if delim_raw == "\t" else delim_raw
-        cols = [
-            self.col_list.item(i).data(Qt.UserRole)
-            for i in range(self.col_list.count())
-            if self.col_list.item(i).checkState() == Qt.Checked
-        ]
+        specs = []
+        cols = []
+        fixed_v = self.fixed_val_edit.text()
+        for i in range(self.col_list.count()):
+            it = self.col_list.item(i)
+            if it.checkState() == Qt.Checked:
+                meta = it.data(Qt.UserRole)
+                fld = meta["field"]
+                hdr = it.text().strip() or meta["header"]
+                cols.append(fld)
+                specs.append({"field": fld, "header": hdr, "fixed_value": fixed_v if fld == "fixed_empty" else ""})
         return {
-            "delimiter": delim,
+            "mode": self.mode_cb.currentData(),
+            "delimiter": self.delim_cb.currentText(),
+            "date_format": self.date_fmt_cb.currentText(),
+            "time_format": self.time_fmt_cb.currentData(),
+            "fixed_value": fixed_v,
             "include_header": self.hdr_chk.isChecked(),
             "columns": cols,
+            "column_specs": specs,
         }
 
     def _save_tpl(self) -> None:
