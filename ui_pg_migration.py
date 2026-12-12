@@ -53,7 +53,7 @@ class PostgresMigrationDialog(QDialog):
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(5432)
 
-        self.db_edit = QLineEdit("stempeldings")
+        self.db_edit = QLineEdit("zeiterfassung")
         self.user_edit = QLineEdit("postgres")
         self.pass_edit = QLineEdit("")
         self.pass_edit.setEchoMode(QLineEdit.Password)

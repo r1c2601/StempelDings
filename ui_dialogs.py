@@ -1,4 +1,3 @@
-import io
 import time
 from typing import Any, Dict, List, Optional
 
@@ -16,13 +15,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
 )
 
-from config import ABWESENHEITS_TYPEN, AUTH_SESSION_TIMEOUT_SECONDS
+from config import ABWESENHEITS_TYPEN, AUTH_SESSION_TIMEOUT_SECONDS, AVAILABLE_EXPORT_COLUMNS
 from database import DatabaseRepository
 from qr_util import export_single_qr_png, generate_qr_label_image
 
@@ -298,7 +299,7 @@ class EditEntryDialog(QDialog):
         self.setWindowTitle(
             f"Datensatz korrigieren – {entry['pos_nr']} {entry['nachname']}, {entry['vorname']}"
         )
-        self.setMinimumWidth(410)
+        self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
         warn = QLabel(
@@ -340,6 +341,9 @@ class EditEntryDialog(QDialog):
         self.note_edit = QLineEdit(entry.get("note") or "")
         self.note_edit.setPlaceholderText("Optional (z. B. AU liegt vor, Korrekturgrund)")
 
+        self.clear_clar_chk = QCheckBox("Status 'in Klärung' als erledigt aufheben")
+        self.clear_clar_chk.setChecked(int(entry.get("needs_clarification") or 0) == 1)
+
         form.addRow("Buchungstyp:", self.type_cb)
         form.addRow("Bereich / Art:", self.bereich_cb)
         form.addRow("Kommen:", self.kommen_edit)
@@ -347,6 +351,8 @@ class EditEntryDialog(QDialog):
         form.addRow("Pause:", self.pause_spin)
         form.addRow("Abwesenheit:", self.absence_cb)
         form.addRow("Notiz:", self.note_edit)
+        if int(entry.get("needs_clarification") or 0) == 1:
+            form.addRow("", self.clear_clar_chk)
         layout.addLayout(form)
 
         self.type_cb.currentIndexChanged.connect(self._toggle_fields)
@@ -421,7 +427,6 @@ class EmployeeDialog(QDialog):
         form.addRow("Standort:", self.loc_cb)
         layout.addLayout(form)
 
-        # QR-Code Vorschau & Einzel-Export
         qr_box = QVBoxLayout()
         self.qr_lbl = QLabel()
         self.qr_lbl.setAlignment(Qt.AlignCenter)
@@ -431,7 +436,7 @@ class EmployeeDialog(QDialog):
         qr_btn_row = QHBoxLayout()
         self.tape_cb = QComboBox()
         self.tape_cb.addItems(["12 mm", "18 mm", "24 mm"])
-        self.tape_cb.setCurrentText("24 mm")
+        self.tape_cb.setCurrentText("12 mm")
         self.tape_cb.currentTextChanged.connect(self._update_qr_preview)
         qr_btn_row.addWidget(QLabel("Bandbreite:"))
         qr_btn_row.addWidget(self.tape_cb)
@@ -459,7 +464,7 @@ class EmployeeDialog(QDialog):
         try:
             return int(txt)
         except ValueError:
-            return 24
+            return 12
 
     def _current_emp_dict(self) -> Dict[str, Any]:
         return {
@@ -493,3 +498,97 @@ class EmployeeDialog(QDialog):
             QMessageBox.information(self, "QR-Etikett", msg)
         else:
             QMessageBox.warning(self, "QR-Etikett", msg)
+
+
+class CsvExportComposerDialog(QDialog):
+    def __init__(self, repo: DatabaseRepository, actor_username: str, parent=None):
+        super().__init__(parent)
+        self.repo = repo
+        self.actor_username = actor_username
+        self.templates = repo.get_export_templates()
+
+        self.setWindowTitle("CSV-Export-Composer (z. B. Disponic)")
+        self.setMinimumWidth(460)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.tpl_cb = QComboBox()
+        self.tpl_cb.addItems(list(self.templates.keys()))
+        self.tpl_cb.currentTextChanged.connect(self._load_selected_tpl)
+
+        self.tpl_name_edit = QLineEdit()
+        self.delim_cb = QComboBox()
+        self.delim_cb.addItems([";", ",", "\t"])
+        self.hdr_chk = QCheckBox("Kopfzeile mit exportieren")
+        self.hdr_chk.setChecked(True)
+
+        form.addRow("Vorlage wählen:", self.tpl_cb)
+        form.addRow("Vorlagenname:", self.tpl_name_edit)
+        form.addRow("Trennzeichen:", self.delim_cb)
+        form.addRow("", self.hdr_chk)
+        layout.addLayout(form)
+
+        layout.addWidget(QLabel("Export-Spalten (per Haken aktivieren):"))
+        self.col_list = QListWidget()
+        for col_key, col_lbl in AVAILABLE_EXPORT_COLUMNS:
+            it = QListWidgetItem(f"{col_lbl} ({col_key})")
+            it.setData(Qt.UserRole, col_key)
+            it.setCheckState(Qt.Unchecked)
+            self.col_list.addItem(it)
+        layout.addWidget(self.col_list)
+
+        btn_save_tpl = QPushButton("Vorlage speichern")
+        btn_save_tpl.clicked.connect(self._save_tpl)
+        layout.addWidget(btn_save_tpl)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Jetzt exportieren")
+        buttons.button(QDialogButtonBox.Cancel).setText("Abbrechen")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        if self.tpl_cb.count() > 0:
+            self._load_selected_tpl(self.tpl_cb.currentText())
+
+    def _load_selected_tpl(self, name: str) -> None:
+        tpl = self.templates.get(name)
+        if not tpl:
+            return
+        self.tpl_name_edit.setText(name)
+        delim = tpl.get("delimiter", ";")
+        self.delim_cb.setCurrentText("\t" if delim == "	" else delim)
+        self.hdr_chk.setChecked(bool(tpl.get("include_header", True)))
+        selected = set(tpl.get("columns") or [])
+        for i in range(self.col_list.count()):
+            it = self.col_list.item(i)
+            key = it.data(Qt.UserRole)
+            it.setCheckState(Qt.Checked if key in selected else Qt.Unchecked)
+
+    def current_template(self) -> Dict[str, Any]:
+        delim_raw = self.delim_cb.currentText()
+        delim = "	" if delim_raw == "\t" else delim_raw
+        cols = [
+            self.col_list.item(i).data(Qt.UserRole)
+            for i in range(self.col_list.count())
+            if self.col_list.item(i).checkState() == Qt.Checked
+        ]
+        return {
+            "delimiter": delim,
+            "include_header": self.hdr_chk.isChecked(),
+            "columns": cols,
+        }
+
+    def _save_tpl(self) -> None:
+        name = self.tpl_name_edit.text().strip()
+        tpl = self.current_template()
+        ok, msg = self.repo.save_export_template(self.actor_username, name, tpl)
+        if ok:
+            self.templates = self.repo.get_export_templates()
+            if self.tpl_cb.findText(name) < 0:
+                self.tpl_cb.addItem(name)
+            self.tpl_cb.setCurrentText(name)
+            QMessageBox.information(self, "Export-Vorlage", msg)
+        else:
+            QMessageBox.warning(self, "Export-Vorlage", msg)

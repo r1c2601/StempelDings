@@ -1,8 +1,7 @@
 import io
-import zipfile
 from typing import Any, Dict, List, Tuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 import qrcode
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
@@ -28,11 +27,6 @@ def export_qr_strip_pdf(
     tape_mm: float = 12.0,
     gap_mm: float = 10.0,
 ) -> Tuple[bool, str]:
-    """
-    Erzeugt einen durchgehenden PDF-Streifen fuer Brother P-Touch TZe-Band (Standard 12 mm).
-    Reiner QR-Code ohne Text/Name daneben, damit er auf 12 mm sauber scanbar bleibt.
-    Nutzbare QR-Hoehe auf 12 mm Band: ~8,16 mm (68 % der Bandbreite).
-    """
     valid_emps = []
     for emp in employees:
         pos_nr = (emp.get("pos_nr") or "").strip()
@@ -48,7 +42,7 @@ def export_qr_strip_pdf(
     try:
         tape_w = max(6.0, min(36.0, float(tape_mm or 12.0)))
         gap = max(2.0, min(50.0, float(gap_mm or 10.0)))
-        qr_size_mm = round(tape_w * 0.68, 2)  # ~8.16 mm bei 12 mm Band
+        qr_size_mm = round(tape_w * 0.68, 2)
         margin_x = 4.0
         total_length_mm = (
             margin_x * 2

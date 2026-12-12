@@ -1,5 +1,5 @@
 import sqlite3
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 
 def _load_pg_driver():
@@ -96,9 +96,18 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS locations (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    bundesland TEXT NOT NULL DEFAULT 'Sachsen',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS departments (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
+    location_name TEXT NOT NULL DEFAULT 'Chemnitz',
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -121,6 +130,7 @@ CREATE TABLE IF NOT EXISTS employees (
     wochenstunden DOUBLE PRECISION NOT NULL DEFAULT 40.0,
     abwesenheitsstunden DOUBLE PRECISION NOT NULL DEFAULT 8.0,
     default_bereich TEXT NOT NULL,
+    location_name TEXT NOT NULL DEFAULT 'Chemnitz',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -141,6 +151,7 @@ CREATE TABLE IF NOT EXISTS time_entries (
     net_minutes INTEGER NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT '',
     is_modified INTEGER NOT NULL DEFAULT 0,
+    needs_clarification INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -182,6 +193,7 @@ def migrate_sqlite_to_postgres(
 ) -> Tuple[bool, str, Dict[str, int]]:
     counts: Dict[str, int] = {
         "app_settings": 0,
+        "locations": 0,
         "departments": 0,
         "users": 0,
         "employees": 0,
@@ -218,38 +230,51 @@ def migrate_sqlite_to_postgres(
             if truncate_first:
                 log("Leere Zieltabelle(n) vor dem Import...")
                 cur.execute(
-                    "TRUNCATE TABLE time_entries, employees, departments, users, app_settings, audit_log RESTART IDENTITY CASCADE;"
+                    "TRUNCATE TABLE time_entries, employees, departments, locations, users, app_settings, audit_log RESTART IDENTITY CASCADE;"
                 )
 
             rows = sq_conn.execute("SELECT key, value FROM app_settings").fetchall()
             for r in rows:
                 cur.execute(
-                    """
-                    INSERT INTO app_settings (key, value) VALUES (%s, %s)
-                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-                    """,
+                    "INSERT INTO app_settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                     (r["key"], r["value"]),
                 )
             counts["app_settings"] = len(rows)
-            log(f"app_settings: {len(rows)} Einträge")
 
-            rows = sq_conn.execute("SELECT id, name, sort_order, created_at FROM departments ORDER BY id").fetchall()
+            sq_tables = {r[0] for r in sq_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "locations" in sq_tables:
+                rows = sq_conn.execute("SELECT id, name, bundesland, sort_order, created_at FROM locations ORDER BY id").fetchall()
+                for r in rows:
+                    cur.execute(
+                        """
+                        INSERT INTO locations (id, name, bundesland, sort_order, created_at)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO UPDATE SET
+                            name = EXCLUDED.name, bundesland = EXCLUDED.bundesland,
+                            sort_order = EXCLUDED.sort_order, created_at = EXCLUDED.created_at
+                        """,
+                        (r["id"], r["name"], r["bundesland"], r["sort_order"], r["created_at"]),
+                    )
+                counts["locations"] = len(rows)
+
+            dept_cols = {c["name"] for c in sq_conn.execute("PRAGMA table_info(departments)").fetchall()}
+            has_dept_loc = "location_name" in dept_cols
+            rows = sq_conn.execute("SELECT * FROM departments ORDER BY id").fetchall()
             for r in rows:
+                d_loc = r["location_name"] if has_dept_loc and r["location_name"] else "Chemnitz"
                 cur.execute(
                     """
-                    INSERT INTO departments (id, name, sort_order, created_at)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO departments (id, name, location_name, sort_order, created_at)
+                    VALUES (%s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
-                        name = EXCLUDED.name, sort_order = EXCLUDED.sort_order, created_at = EXCLUDED.created_at
+                        name = EXCLUDED.name, location_name = EXCLUDED.location_name,
+                        sort_order = EXCLUDED.sort_order, created_at = EXCLUDED.created_at
                     """,
-                    (r["id"], r["name"], r["sort_order"], r["created_at"]),
+                    (r["id"], r["name"], d_loc, r["sort_order"], r["created_at"]),
                 )
             counts["departments"] = len(rows)
-            log(f"departments: {len(rows)} Bereiche")
 
-            rows = sq_conn.execute(
-                "SELECT id, username, display_name, role, password_hash, is_active, created_at FROM users ORDER BY id"
-            ).fetchall()
+            rows = sq_conn.execute("SELECT id, username, display_name, role, password_hash, is_active, created_at FROM users ORDER BY id").fetchall()
             for r in rows:
                 cur.execute(
                     """
@@ -260,100 +285,71 @@ def migrate_sqlite_to_postgres(
                         role = EXCLUDED.role, password_hash = EXCLUDED.password_hash,
                         is_active = EXCLUDED.is_active, created_at = EXCLUDED.created_at
                     """,
-                    (
-                        r["id"], r["username"], r["display_name"], r["role"],
-                        r["password_hash"], r["is_active"], r["created_at"],
-                    ),
+                    (r["id"], r["username"], r["display_name"], r["role"], r["password_hash"], r["is_active"], r["created_at"]),
                 )
             counts["users"] = len(rows)
-            log(f"users: {len(rows)} Benutzer")
 
-            rows = sq_conn.execute(
-                """
-                SELECT id, pos_nr, nachname, vorname, wochenstunden,
-                       abwesenheitsstunden, default_bereich, is_active, created_at
-                FROM employees ORDER BY id
-                """
-            ).fetchall()
+            emp_cols = {c["name"] for c in sq_conn.execute("PRAGMA table_info(employees)").fetchall()}
+            has_emp_loc = "location_name" in emp_cols
+            rows = sq_conn.execute("SELECT * FROM employees ORDER BY id").fetchall()
             for r in rows:
+                e_loc = r["location_name"] if has_emp_loc and r["location_name"] else "Chemnitz"
                 cur.execute(
                     """
                     INSERT INTO employees (
                         id, pos_nr, nachname, vorname, wochenstunden,
-                        abwesenheitsstunden, default_bereich, is_active, created_at
+                        abwesenheitsstunden, default_bereich, location_name, is_active, created_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
                         pos_nr = EXCLUDED.pos_nr, nachname = EXCLUDED.nachname, vorname = EXCLUDED.vorname,
                         wochenstunden = EXCLUDED.wochenstunden, abwesenheitsstunden = EXCLUDED.abwesenheitsstunden,
-                        default_bereich = EXCLUDED.default_bereich, is_active = EXCLUDED.is_active,
-                        created_at = EXCLUDED.created_at
+                        default_bereich = EXCLUDED.default_bereich, location_name = EXCLUDED.location_name,
+                        is_active = EXCLUDED.is_active, created_at = EXCLUDED.created_at
                     """,
                     (
                         r["id"], r["pos_nr"], r["nachname"], r["vorname"],
                         float(r["wochenstunden"]), float(r["abwesenheitsstunden"]),
-                        r["default_bereich"], r["is_active"], r["created_at"],
+                        r["default_bereich"], e_loc, r["is_active"], r["created_at"],
                     ),
                 )
             counts["employees"] = len(rows)
-            log(f"employees: {len(rows)} Mitarbeiter")
 
             te_cols = {c["name"] for c in sq_conn.execute("PRAGMA table_info(time_entries)").fetchall()}
             has_note = "note" in te_cols
-            if has_note:
-                rows = sq_conn.execute(
-                    """
-                    SELECT id, employee_id, work_date, bereich, entry_type,
-                           kommen, gehen, pause_min, absence_type, net_minutes,
-                           note, is_modified, created_at, updated_at
-                    FROM time_entries ORDER BY id
-                    """
-                ).fetchall()
-            else:
-                rows = sq_conn.execute(
-                    """
-                    SELECT id, employee_id, work_date, bereich, entry_type,
-                           kommen, gehen, pause_min, absence_type, net_minutes,
-                           '' AS note, is_modified, created_at, updated_at
-                    FROM time_entries ORDER BY id
-                    """
-                ).fetchall()
-
+            has_clar = "needs_clarification" in te_cols
+            rows = sq_conn.execute("SELECT * FROM time_entries ORDER BY id").fetchall()
             for r in rows:
+                note_v = (r["note"] or "") if has_note else ""
+                clar_v = int(r["needs_clarification"] or 0) if has_clar else 0
                 cur.execute(
                     """
                     INSERT INTO time_entries (
                         id, employee_id, work_date, bereich, entry_type,
                         kommen, gehen, pause_min, absence_type, net_minutes,
-                        note, is_modified, created_at, updated_at
+                        note, is_modified, needs_clarification, created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
                         employee_id = EXCLUDED.employee_id, work_date = EXCLUDED.work_date,
                         bereich = EXCLUDED.bereich, entry_type = EXCLUDED.entry_type,
                         kommen = EXCLUDED.kommen, gehen = EXCLUDED.gehen, pause_min = EXCLUDED.pause_min,
                         absence_type = EXCLUDED.absence_type, net_minutes = EXCLUDED.net_minutes,
                         note = EXCLUDED.note, is_modified = EXCLUDED.is_modified,
+                        needs_clarification = EXCLUDED.needs_clarification,
                         created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at
                     """,
                     (
                         r["id"], r["employee_id"], r["work_date"], r["bereich"], r["entry_type"],
                         r["kommen"] or "", r["gehen"] or "", int(r["pause_min"] or 0),
                         r["absence_type"] or "", int(r["net_minutes"] or 0),
-                        r["note"] or "", int(r["is_modified"] or 0),
+                        note_v, int(r["is_modified"] or 0), clar_v,
                         r["created_at"], r["updated_at"],
                     ),
                 )
             counts["time_entries"] = len(rows)
-            log(f"time_entries: {len(rows)} Zeitbuchungen")
 
-            rows = sq_conn.execute(
-                """
-                SELECT id, timestamp, username, action, entity_type, entity_id,
-                       target_label, diff_summary, before_json, after_json
-                FROM audit_log ORDER BY id
-                """
-            ).fetchall()
+            rows = sq_conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
             for r in rows:
                 cur.execute(
                     """
@@ -376,10 +372,8 @@ def migrate_sqlite_to_postgres(
                     ),
                 )
             counts["audit_log"] = len(rows)
-            log(f"audit_log: {len(rows)} Protokolleinträge")
 
-            log("Aktualisiere PostgreSQL-Sequenzen...")
-            for tbl in ("departments", "users", "employees", "time_entries", "audit_log"):
+            for tbl in ("locations", "departments", "users", "employees", "time_entries", "audit_log"):
                 cur.execute(
                     f"SELECT setval(pg_get_serial_sequence(%s, 'id'), COALESCE((SELECT MAX(id) FROM {tbl}), 1), true);",
                     (tbl,),
@@ -389,6 +383,7 @@ def migrate_sqlite_to_postgres(
         log("Migration erfolgreich abgeschlossen!")
         summary = (
             "SQLite -> PostgreSQL Migration erfolgreich:\n"
+            f"• Standorte: {counts['locations']}\n"
             f"• Mitarbeiter: {counts['employees']}\n"
             f"• Zeitbuchungen: {counts['time_entries']}\n"
             f"• Bereiche: {counts['departments']}\n"

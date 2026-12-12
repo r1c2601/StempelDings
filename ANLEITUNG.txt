@@ -1,16 +1,24 @@
 ====================================================================
-  STEMPELDINGS v1.3.1 - STABILER SQLITE-BETRIEB & ZENTRALER PFAD
+  ZEITERFASSUNG v1.4.3 - SQLITE-BETRIEB, AUTOPAUSE & BACKUP
 ====================================================================
 
 1. ZENTRALER DATENORDNER (LAUFWERK / UNC) MIT SICHEREM FALLBACK
---------------------------------------------------------------------
-1. Unter "Einstellungen, Speicherort & Bereiche" den gewünschten
-   Ordnerpfad eintragen oder waehlen und mit "Pfad uebernehmen (Admin)"
-   speichern.
-2. Vor dem Uebernehmen prueft die App automatisch, ob der Zielordner
-   beschreibbar ist.
-3. Falls ein konfiguriertes Netzlaufwerk/UNC beim Start einmal nicht
-   erreichbar ist, faellt die App sauber auf den lokalen data-Ordner
-   zurueck, statt den Start zu blockieren.
-4. Falls ein gespeicherter Pfad komplett zurueckgesetzt werden soll:
-   Einfach "path_config.json" im Programmordner loeschen.
+   - Unter "Einstellungen & Orte" den gewuenschten Ordnerpfad
+     eintragen oder waehlen und uebernehmen (Administrator-Recht).
+   - Bei nicht erreichbarem Netzlaufwerk faellt die App automatisch
+     auf den lokalen Ordner "data" zurueck.
+
+2. QR-SCAN, 30s-SPERRE & "IN KLAERUNG"
+   - 30-Sekunden-Doppelbuchungssperre pro Mitarbeiter.
+   - Kurzes akustisches Feedback bei jedem Scan.
+   - Offene Vortages-Stempelungen sowie 3./weitere Scans am selben
+     Tag werden dunkelrot mit weisser Schrift als "in Klaerung"
+     hervorgehoben.
+
+3. AUTOPAUSE, BRANDING, CSV-EXPORT & BACKUPS
+   - Konfigurierbare Autopause (> 6 Std. und > 9 Std.).
+   - Eigenes Firmenlogo und Titel unter "Einstellungen & Orte".
+   - CSV-Export-Composer mit anpassbaren Vorlagen (z. B. Disponic).
+   - Automatisches taegliches Backup in "backups/" mit gestaffelter
+     Aufbewahrung (14 Tage taeglich, 8 Wochen woechentlich,
+     6-12 Monate monatlich).

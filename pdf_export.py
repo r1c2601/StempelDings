@@ -11,7 +11,6 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from database import count_workdays_in_month, format_hours_signed, format_minutes_as_hours
-from holidays_util import get_holiday_dates_for_month
 
 WEEKDAYS_DE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
 
@@ -22,7 +21,6 @@ def print_pdf_to_printer(pdf_path: str, printer_name: Optional[str] = None) -> t
     try:
         if os.name == "nt":
             if printer_name and printer_name.strip():
-                # Print via PowerShell Start-Process -Verb PrintTo without changing system default printer
                 ps_cmd = (
                     f"$p = '{pdf_path.replace(chr(39), chr(39)*2)}'; "
                     f"$pr = '{printer_name.replace(chr(39), chr(39)*2)}'; "
@@ -54,7 +52,6 @@ def export_monthly_pdf(
     weekend_days = {
         d for d in range(1, days_in_month + 1) if datetime(year, month, d).weekday() >= 5
     }
-    # Feiertage werden pro Zeile anhand des jeweiligen Bereichs-Standorts/Bundeslands markiert
 
     doc = SimpleDocTemplate(
         output_path,
@@ -83,8 +80,10 @@ def export_monthly_pdf(
 
     yellow_cells = []
     holiday_cells = []
+    clar_cells = []
     for r_idx, r in enumerate(rows, start=1):
         row_hols = set(r.get("holiday_days") or [])
+        day_clar = r.get("day_clarification") or {}
         line = [
             r["pos_nr"],
             f"{r['nachname']}, {r['vorname']}",
@@ -93,7 +92,9 @@ def export_monthly_pdf(
         for d in range(1, days_in_month + 1):
             val = r["days"].get(d, "")
             line.append(val)
-            if r["day_modified"].get(d, False):
+            if day_clar.get(d, False):
+                clar_cells.append((2 + d, r_idx))
+            elif r["day_modified"].get(d, False):
                 yellow_cells.append((2 + d, r_idx))
             elif d in row_hols:
                 holiday_cells.append((2 + d, r_idx))
@@ -126,6 +127,10 @@ def export_monthly_pdf(
 
     for col_i, row_i in yellow_cells:
         style_cmds.append(("BACKGROUND", (col_i, row_i), (col_i, row_i), colors.HexColor("#FEF08A")))
+
+    for col_i, row_i in clar_cells:
+        style_cmds.append(("BACKGROUND", (col_i, row_i), (col_i, row_i), colors.HexColor("#7F1D1D")))
+        style_cmds.append(("TEXTCOLOR", (col_i, row_i), (col_i, row_i), colors.white))
 
     tbl.setStyle(TableStyle(style_cmds))
     elements.append(tbl)
@@ -215,6 +220,8 @@ def export_employee_pdf(
                     g_txt = x["gehen"] if x["gehen"] else "offen"
                     p_txt = f" (P: {x['pause_min']}m)" if x["pause_min"] else ""
                     desc = f"{x['kommen']} - {g_txt}{p_txt}"
+                    if int(x.get("needs_clarification") or 0) == 1:
+                        desc += " [in Klärung]"
                 table_data.append([
                     f"{d:02d}.{month:02d}.{year}",
                     wd_str,

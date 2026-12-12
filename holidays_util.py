@@ -3,7 +3,6 @@ from typing import Dict, Set
 
 
 def _easter_sunday(year: int) -> date:
-    # Anonymous Gregorian algorithm
     a = year % 19
     b = year // 100
     c = year % 100
@@ -22,7 +21,6 @@ def _easter_sunday(year: int) -> date:
 
 
 def _repentance_day(year: int) -> date:
-    # Wednesday before Nov 23 (i.e. between Nov 16 and Nov 22)
     nov23 = date(year, 11, 23)
     offset = (nov23.weekday() - 2) % 7
     if offset == 0:

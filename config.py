@@ -4,7 +4,7 @@ import sys
 from typing import Any, Dict, Tuple
 
 DEFAULT_APP_TITLE = "Zeiterfassung"
-APP_VERSION = "v1.4.2"
+APP_VERSION = "v1.4.3"
 
 GERMAN_STATES = [
     "Bundeseinheitlich (Bund)",
@@ -26,6 +26,69 @@ GERMAN_STATES = [
     "Thüringen",
 ]
 
+DEFAULT_BACKUP_POLICY: Dict[str, Any] = {
+    "daily_keep": 14,
+    "weekly_keep": 8,
+    "monthly_keep": 6,  # 6 bis 12 Monate einstellbar
+}
+
+DEFAULT_AUTOPAUSE_RULES: Dict[str, Any] = {
+    "enabled": True,
+    "over_6h_trigger_min": 360,
+    "over_6h_pause_min": 30,
+    "over_9h_trigger_min": 540,
+    "over_9h_pause_min": 45,
+}
+
+AVAILABLE_EXPORT_COLUMNS = [
+    ("pos_nr", "Personalnummer"),
+    ("nachname", "Nachname"),
+    ("vorname", "Vorname"),
+    ("work_date", "Datum"),
+    ("bereich", "Bereich"),
+    ("entry_type", "Typ"),
+    ("kommen", "Kommen"),
+    ("gehen", "Gehen"),
+    ("pause_min", "Pause (Min)"),
+    ("absence_type", "Abwesenheit"),
+    ("net_hhmm", "Netto (HH:MM)"),
+    ("net_hours_dec", "Netto (Dezimal)"),
+    ("note", "Notiz"),
+]
+
+DEFAULT_EXPORT_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "Standard (Semikolon)": {
+        "delimiter": ";",
+        "include_header": True,
+        "columns": [
+            "pos_nr",
+            "nachname",
+            "vorname",
+            "work_date",
+            "bereich",
+            "kommen",
+            "gehen",
+            "pause_min",
+            "net_hours_dec",
+            "note",
+        ],
+    },
+    "Disponic": {
+        "delimiter": ";",
+        "include_header": True,
+        "columns": [
+            "pos_nr",
+            "work_date",
+            "kommen",
+            "gehen",
+            "pause_min",
+            "bereich",
+            "absence_type",
+            "note",
+        ],
+    },
+}
+
 
 def get_exe_dir() -> str:
     if getattr(sys, "frozen", False):
@@ -43,6 +106,10 @@ def get_header_config_file() -> str:
 
 def get_default_data_dir() -> str:
     return os.path.join(get_exe_dir(), "data")
+
+
+def get_default_backup_dir() -> str:
+    return os.path.join(get_exe_dir(), "backups")
 
 
 def load_path_config() -> Dict[str, Any]:
@@ -136,6 +203,7 @@ def get_db_path() -> str:
 
 
 AUTH_SESSION_TIMEOUT_SECONDS = 600  # 10 Minuten
+QR_DUPLICATE_LOCK_SECONDS = 30     # 30-Sekunden-Doppelbuchungssperre
 
 DEFAULT_AREAS = ["Bereich 1", "Bereich 2"]
 
@@ -174,4 +242,5 @@ AUDIT_ACTION_LABELS = {
     "FLAGS_CLEARED": "Markierungen freigegeben",
     "DB_BACKUP": "Datenbank-Backup",
     "DB_PATH_CHANGE": "Datenbankpfad geändert",
+    "PG_MIGRATION": "PostgreSQL-Migration",
 }
